@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="description" content="NotEnoughCharts: fast, free, open-source TradingView-style charts with 60+ indicators.">
+<meta name="theme-color" content="#131722">
+<title>NotEnoughCharts</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23131722'/%3E%3Cpath d='M9 8v16M16 5v22M23 10v12' stroke='%23089981' stroke-width='2.5'/%3E%3Crect x='6.5' y='12' width='5' height='8' fill='%23f23645'/%3E%3Crect x='13.5' y='9' width='5' height='12' fill='%23089981'/%3E%3Crect x='20.5' y='13' width='5' height='6' fill='%23089981'/%3E%3C/svg%3E">
+<style>/*CSS*/</style>
+</head>
+<body>
+<header id="top">
+  <button id="symBtn" class="sym" title="Symbol search (/)"><b>…</b></button>
+  <div id="lastPx" class="lastpx"></div>
+  <div id="ivs" class="ivs"></div>
+  <select id="typeSel" title="Chart type"></select>
+  <button id="indBtn" class="btn" title="Indicators (i)"><span class="fx">ƒx</span><span class="hide-sm"> Indicators</span></button>
+  <span class="grow"></span>
+  <button id="snapBtn" class="icon-btn" title="Snapshot">📷</button>
+  <button id="setBtn" class="icon-btn" title="Settings">⚙</button>
+  <button id="watchBtn" class="icon-btn" title="Watchlist">☰</button>
+</header>
+<main id="app">
+  <nav id="tools" aria-label="Drawing tools"></nav>
+  <section id="chartWrap">
+    <div id="chart"></div>
+    <div id="legends"></div>
+    <div id="status"></div>
+  </section>
+  <aside id="watch">
+    <div class="w-head"><b>Watchlist</b><button id="addWatch" class="btn small" title="Add current symbol">+ Add</button></div>
+    <div id="watchList"></div>
+  </aside>
+</main>
+<div id="toast"></div>
+<script>/*LWC*/</script>
+<script>/*APP*/</script>
+</body>
+</html>

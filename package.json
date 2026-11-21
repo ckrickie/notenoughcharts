@@ -1,0 +1,14 @@
+{
+  "name": "notenoughcharts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Fast, free, open-source TradingView-style charts with 60+ indicators.",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node test/run-indicators.mjs test/aapl.json"
+  },
+  "dependencies": { "lightweight-charts": "5.3.0" },
+  "devDependencies": { "esbuild": "^0.28.2" }
+}
