@@ -201,6 +201,7 @@ export const INDICATORS = [
     inputs: [{ k: 'jaw', label: 'Jaw length', t: 'int', d: 13 }, { k: 'teeth', label: 'Teeth length', t: 'int', d: 8 }, { k: 'lips', label: 'Lips length', t: 'int', d: 5 },
       { k: 'jawOff', label: 'Jaw offset', t: 'int', d: 8 }, { k: 'teethOff', label: 'Teeth offset', t: 'int', d: 5 }, { k: 'lipsOff', label: 'Lips offset', t: 'int', d: 3 }],
     outputs: [{ k: 'jaw', label: 'Jaw', color: '#2962ff', w: 1.5 }, { k: 'teeth', label: 'Teeth', color: '#e91e63', w: 1.5 }, { k: 'lips', label: 'Lips', color: '#66bb6a', w: 1.5 }],
+    fills: [{ a: 'upper', b: 'lower', color: 'rgba(33,150,243,0.06)' }],
     calc(D, p) { const x = source(D, 'hl2'); return { jaw: rma(x, p.jaw), teeth: rma(x, p.teeth), lips: rma(x, p.lips), _shift: { jaw: p.jawOff, teeth: p.teethOff, lips: p.lipsOff } }; },
   },
 
@@ -209,24 +210,28 @@ export const INDICATORS = [
     id: 'bb', name: 'Bollinger Bands', short: 'BB', overlay: true, cat: 'Bands & channels',
     inputs: [LEN(20), SRC(), { k: 'mult', label: 'StdDev', t: 'float', d: 2, step: 0.1 }, { k: 'maType', label: 'Basis MA', t: 'select', d: 'SMA', opts: MA_TYPES }],
     outputs: [{ k: 'basis', label: 'Basis', color: '#ff6d00', w: 1 }, { k: 'upper', label: 'Upper', color: '#2962ff', w: 1 }, { k: 'lower', label: 'Lower', color: '#2962ff', w: 1 }],
+    fills: [{ a: 'upper', b: 'lower', color: 'rgba(33,150,243,0.06)' }],
     calc(D, p) { const x = source(D, p.source), b = maOf(p.maType, x, p.length, D.v), sd = stdev(x, p.length); return { basis: b, upper: zip(b, sd, (m, s) => m + p.mult * s), lower: zip(b, sd, (m, s) => m - p.mult * s) }; },
   },
   {
     id: 'kc', name: 'Keltner Channels', short: 'KC', overlay: true, cat: 'Bands & channels',
     inputs: [LEN(20), SRC(), { k: 'mult', label: 'Multiplier', t: 'float', d: 2, step: 0.1 }, { k: 'atrLen', label: 'ATR length', t: 'int', d: 10 }, { k: 'useEma', label: 'Use EMA', t: 'bool', d: true }],
     outputs: [{ k: 'basis', label: 'Basis', color: '#2962ff', w: 1 }, { k: 'upper', label: 'Upper', color: '#2962ff', w: 1 }, { k: 'lower', label: 'Lower', color: '#2962ff', w: 1 }],
+    fills: [{ a: 'upper', b: 'lower', color: 'rgba(33,150,243,0.06)' }],
     calc(D, p) { const x = source(D, p.source), b = p.useEma ? ema(x, p.length) : sma(x, p.length), r = atr(D.h, D.l, D.c, p.atrLen); return { basis: b, upper: zip(b, r, (m, a) => m + p.mult * a), lower: zip(b, r, (m, a) => m - p.mult * a) }; },
   },
   {
     id: 'dc', name: 'Donchian Channels', short: 'DC', overlay: true, cat: 'Bands & channels',
     inputs: [LEN(20)],
     outputs: [{ k: 'basis', label: 'Basis', color: '#ff6d00', w: 1 }, { k: 'upper', label: 'Upper', color: '#2962ff', w: 1 }, { k: 'lower', label: 'Lower', color: '#2962ff', w: 1 }],
+    fills: [{ a: 'upper', b: 'lower', color: 'rgba(33,150,243,0.06)' }],
     calc(D, p) { const u = highest(D.h, p.length), l = lowest(D.l, p.length); return { basis: zip(u, l, (a, b) => (a + b) / 2), upper: u, lower: l }; },
   },
   {
     id: 'env', name: 'Envelope', short: 'Env', overlay: true, cat: 'Bands & channels',
     inputs: [LEN(20), SRC(), { k: 'pct', label: 'Percent', t: 'float', d: 10, step: 0.5 }, { k: 'exp', label: 'Exponential', t: 'bool', d: false }],
     outputs: [{ k: 'basis', label: 'Basis', color: '#ff6d00', w: 1 }, { k: 'upper', label: 'Upper', color: '#2962ff', w: 1 }, { k: 'lower', label: 'Lower', color: '#2962ff', w: 1 }],
+    fills: [{ a: 'upper', b: 'lower', color: 'rgba(33,150,243,0.06)' }],
     calc(D, p) { const x = source(D, p.source), b = p.exp ? ema(x, p.length) : sma(x, p.length), k = p.pct / 100; return { basis: b, upper: map(b, (m) => m * (1 + k)), lower: map(b, (m) => m * (1 - k)) }; },
   },
   {
@@ -234,6 +239,7 @@ export const INDICATORS = [
     inputs: [{ k: 'conv', label: 'Conversion line', t: 'int', d: 9 }, { k: 'base', label: 'Base line', t: 'int', d: 26 }, { k: 'spanB', label: 'Leading span B', t: 'int', d: 52 }, { k: 'disp', label: 'Displacement', t: 'int', d: 26 }],
     outputs: [{ k: 'conv', label: 'Conversion', color: '#2962ff', w: 1 }, { k: 'base', label: 'Base', color: '#b71c1c', w: 1 }, { k: 'lag', label: 'Lagging', color: '#43a047', w: 1 },
       { k: 'a', label: 'Lead A', color: '#66bb6a', w: 1 }, { k: 'b', label: 'Lead B', color: '#ef5350', w: 1 }],
+    fills: [{ a: 'a', b: 'b', up: 'rgba(67,160,71,0.18)', down: 'rgba(244,67,54,0.18)' }],
     calc(D, p) {
       const mid = (n) => zip(highest(D.h, n), lowest(D.l, n), (a, b) => (a + b) / 2);
       const conv = mid(p.conv), base = mid(p.base);
@@ -611,7 +617,192 @@ export const INDICATORS = [
     outputs: [{ k: 'v', label: 'VolOsc', color: '#2962ff', w: 1.5 }], levels: [0],
     calc(D, p) { const s = ema(D.v, p.slow); return { v: zip(ema(D.v, p.fast), s, (a, b) => b === 0 ? 0 : 100 * (a - b) / b) }; },
   },
+
+  // ---- added in v0.2
+  {
+    id: 'pivots', name: 'Pivot Points Standard', short: 'Pivots', overlay: true, cat: 'Bands & channels', noScale: true,
+    inputs: [{ k: 'kind', label: 'Type', t: 'select', d: 'Traditional', opts: ['Traditional', 'Fibonacci', 'Woodie', 'Classic', 'Camarilla'] },
+      { k: 'tf', label: 'Pivots timeframe', t: 'select', d: 'Auto', opts: ['Auto', 'Day', 'Week', 'Month', 'Year'] }],
+    outputs: [{ k: 'r3', label: 'R3', color: '#f23645', w: 1, step: true }, { k: 'r2', label: 'R2', color: '#f23645', w: 1, step: true }, { k: 'r1', label: 'R1', color: '#f23645', w: 1, step: true },
+      { k: 'p', label: 'P', color: '#ff9800', w: 1.5, step: true }, { k: 's1', label: 'S1', color: '#089981', w: 1, step: true }, { k: 's2', label: 'S2', color: '#089981', w: 1, step: true }, { k: 's3', label: 'S3', color: '#089981', w: 1, step: true }],
+    calc(D, p) {
+      const n = D.c.length, sec = D.sec || 86400, out = { r3: F(n), r2: F(n), r1: F(n), p: F(n), s1: F(n), s2: F(n), s3: F(n) };
+      const tf = p.tf !== 'Auto' ? p.tf : sec < 86400 ? 'Day' : sec < 604800 ? 'Week' : sec < 2592000 ? 'Month' : 'Year';
+      const key = (t) => { const d = new Date(t * 1000); return tf === 'Day' ? Math.floor(t / 86400) : tf === 'Week' ? Math.floor((t / 86400 + 3) / 7) : tf === 'Month' ? d.getUTCFullYear() * 12 + d.getUTCMonth() : d.getUTCFullYear(); };
+      let cur = null, H = -Infinity, Lo = Infinity, C = NaN, lv = null;
+      for (let i = 0; i < n; i++) {
+        const k = key(D.t[i]);
+        if (k !== cur) { if (cur !== null) lv = pivotLevels(p.kind, H, Lo, C); cur = k; H = -Infinity; Lo = Infinity; }
+        if (D.h[i] > H) H = D.h[i]; if (D.l[i] < Lo) Lo = D.l[i]; C = D.c[i];
+        if (lv) for (const kk in out) out[kk][i] = lv[kk];
+      }
+      return out;
+    },
+  },
+  {
+    id: 'zigzag', name: 'ZigZag', short: 'ZigZag', overlay: true, cat: 'Trend',
+    inputs: [{ k: 'dev', label: 'Price deviation %', t: 'float', d: 5, step: 0.5 }],
+    outputs: [{ k: 'v', label: 'ZigZag', color: '#2962ff', w: 2, sparse: true }],
+    calc(D, p) {
+      const { h, l } = D, n = h.length, o = F(n), dev = p.dev / 100;
+      if (!n) return { v: o };
+      let dir = 0, extI = 0, hiP = h[0], hiI = 0, loP = l[0], loI = 0, extP = NaN;
+      for (let i = 1; i < n; i++) {
+        if (dir === 0) {
+          if (h[i] > hiP) { hiP = h[i]; hiI = i; } if (l[i] < loP) { loP = l[i]; loI = i; }
+          if (hiP >= loP * (1 + dev)) { if (loI < hiI) { o[loI] = loP; dir = 1; extP = hiP; extI = hiI; } else { o[hiI] = hiP; dir = -1; extP = loP; extI = loI; } }
+          continue;
+        }
+        if (dir === 1) {
+          if (h[i] > extP) { extP = h[i]; extI = i; }
+          else if (l[i] <= extP * (1 - dev)) { o[extI] = extP; dir = -1; extP = l[i]; extI = i; }
+        } else {
+          if (l[i] < extP) { extP = l[i]; extI = i; }
+          else if (h[i] >= extP * (1 + dev)) { o[extI] = extP; dir = 1; extP = h[i]; extI = i; }
+        }
+      }
+      if (dir !== 0) o[extI] = extP; // live leg to the latest extreme (not yet confirmed)
+      return { v: o };
+    },
+  },
+  {
+    id: 'chandelier', name: 'Chandelier Exit', short: 'CE', overlay: true, cat: 'Trend',
+    inputs: [LEN(22, 'ATR period'), { k: 'mult', label: 'ATR multiplier', t: 'float', d: 3, step: 0.1 }, { k: 'useClose', label: 'Use close for extremes', t: 'bool', d: true }],
+    outputs: [{ k: 'long', label: 'Long stop', color: '#089981', w: 1.5 }, { k: 'short', label: 'Short stop', color: '#f23645', w: 1.5 }],
+    calc(D, p) {
+      const n = D.c.length, a = atr(D.h, D.l, D.c, p.length), hi = highest(p.useClose ? D.c : D.h, p.length), lo = lowest(p.useClose ? D.c : D.l, p.length);
+      const L = F(n), S = F(n); let pl = NaN, ps = NaN, dir = 1;
+      for (let i = 0; i < n; i++) {
+        if (!isNum(a[i]) || !isNum(hi[i])) continue;
+        let ls = hi[i] - p.mult * a[i], ss = lo[i] + p.mult * a[i];
+        const lsp = isNum(pl) ? pl : ls, ssp = isNum(ps) ? ps : ss;
+        if (i > 0 && D.c[i - 1] > lsp) ls = Math.max(ls, lsp);
+        if (i > 0 && D.c[i - 1] < ssp) ss = Math.min(ss, ssp);
+        dir = D.c[i] > ssp ? 1 : D.c[i] < lsp ? -1 : dir;
+        if (dir === 1) L[i] = ls; else S[i] = ss;
+        pl = ls; ps = ss;
+      }
+      return { long: L, short: S };
+    },
+  },
+  {
+    id: 'lrc', name: 'Linear Regression Channel', short: 'LinReg', overlay: true, cat: 'Bands & channels',
+    inputs: [LEN(100, 'Count'), SRC(), { k: 'mult', label: 'Deviation', t: 'float', d: 2, step: 0.1 }],
+    outputs: [{ k: 'mid', label: 'Middle', color: '#ff9800', w: 1.5 }, { k: 'upper', label: 'Upper', color: '#2962ff', w: 1 }, { k: 'lower', label: 'Lower', color: '#2962ff', w: 1 }],
+    fills: [{ a: 'upper', b: 'lower', color: 'rgba(41,98,255,0.07)' }],
+    calc(D, p) {
+      const x = source(D, p.source), n = x.length, N = Math.min(p.length, n), mid = F(n), up = F(n), lo = F(n);
+      if (N < 2) return { mid, upper: up, lower: lo };
+      let sx = 0, sy = 0, sxy = 0, sxx = 0; for (let j = 0; j < N; j++) { const v = x[n - N + j]; sx += j; sy += v; sxy += j * v; sxx += j * j; }
+      const slope = (N * sxy - sx * sy) / (N * sxx - sx * sx), b0 = (sy - slope * sx) / N;
+      let ss = 0; for (let j = 0; j < N; j++) { const r = x[n - N + j] - (b0 + slope * j); ss += r * r; }
+      const sd = Math.sqrt(ss / N);
+      for (let j = 0; j < N; j++) { const m = b0 + slope * j; mid[n - N + j] = m; up[n - N + j] = m + p.mult * sd; lo[n - N + j] = m - p.mult * sd; }
+      return { mid, upper: up, lower: lo };
+    },
+  },
+  {
+    id: 'ribbon', name: 'Moving Average Ribbon', short: 'MA Ribbon', overlay: true, cat: 'Moving averages',
+    inputs: [{ k: 'type', label: 'MA type', t: 'select', d: 'EMA', opts: MA_TYPES }, SRC(), { k: 'l1', label: 'MA 1', t: 'int', d: 20 }, { k: 'l2', label: 'MA 2', t: 'int', d: 50 }, { k: 'l3', label: 'MA 3', t: 'int', d: 100 }, { k: 'l4', label: 'MA 4', t: 'int', d: 200 }],
+    outputs: [{ k: 'a', label: 'MA 1', color: '#f6c309', w: 1 }, { k: 'b', label: 'MA 2', color: '#fb9800', w: 1 }, { k: 'c', label: 'MA 3', color: '#fb6500', w: 1 }, { k: 'd', label: 'MA 4', color: '#f60c0c', w: 1 }],
+    calc(D, p) { const x = source(D, p.source); return { a: maOf(p.type, x, p.l1, D.v), b: maOf(p.type, x, p.l2, D.v), c: maOf(p.type, x, p.l3, D.v), d: maOf(p.type, x, p.l4, D.v) }; },
+  },
+  {
+    id: 'macross', name: 'MA Cross', short: 'MA Cross', overlay: true, cat: 'Moving averages',
+    inputs: [{ k: 'fast', label: 'Fast length', t: 'int', d: 9 }, { k: 'slow', label: 'Slow length', t: 'int', d: 21 }, { k: 'type', label: 'MA type', t: 'select', d: 'SMA', opts: MA_TYPES }, SRC()],
+    outputs: [{ k: 'fast', label: 'Fast', color: '#43a047', w: 1.5 }, { k: 'slow', label: 'Slow', color: '#f23645', w: 1.5 }, { k: 'cross', label: 'Cross', color: '#2962ff', w: 1, type: 'dots' }],
+    calc(D, p) {
+      const x = source(D, p.source), f = maOf(p.type, x, p.fast, D.v), s = maOf(p.type, x, p.slow, D.v), c = F(x.length);
+      for (let i = 1; i < x.length; i++) if (isNum(f[i - 1]) && isNum(s[i - 1]) && f[i] !== s[i] && Math.sign(f[i] - s[i]) !== Math.sign(f[i - 1] - s[i - 1])) c[i] = (f[i] + s[i]) / 2;
+      return { fast: f, slow: s, cross: c };
+    },
+  },
+  {
+    id: 'fractals', name: 'Williams Fractals', short: 'Fractals', overlay: true, cat: 'Trend',
+    inputs: [{ k: 'n', label: 'Periods', t: 'int', d: 2 }],
+    outputs: [{ k: 'up', label: 'Up fractal', color: '#089981', w: 1, type: 'dots' }, { k: 'down', label: 'Down fractal', color: '#f23645', w: 1, type: 'dots' }],
+    calc(D, p) {
+      const { h, l } = D, n = h.length, k = p.n, up = F(n), dn = F(n);
+      for (let i = k; i < n - k; i++) {
+        let isUp = true, isDn = true;
+        for (let j = 1; j <= k; j++) { if (!(h[i] > h[i - j] && h[i] > h[i + j])) isUp = false; if (!(l[i] < l[i - j] && l[i] < l[i + j])) isDn = false; }
+        if (isUp) up[i] = h[i]; if (isDn) dn[i] = l[i];
+      }
+      return { up, down: dn };
+    },
+  },
+  {
+    id: 'vpvr', name: 'Volume Profile (visible range)', short: 'VPVR', overlay: true, cat: 'Volume', special: 'vpvr',
+    inputs: [{ k: 'rows', label: 'Rows', t: 'int', d: 24, min: 5, max: 200 }, { k: 'va', label: 'Value area %', t: 'int', d: 70, min: 10, max: 100 }, { k: 'width', label: 'Width % of chart', t: 'int', d: 30, min: 5, max: 90 }],
+    outputs: [],
+    calc() { return {}; },
+  },
+  {
+    id: 'squeeze', name: 'Squeeze Momentum', short: 'SQZMOM', cat: 'Volatility',
+    inputs: [{ k: 'bbLen', label: 'BB length', t: 'int', d: 20 }, { k: 'bbMult', label: 'BB mult', t: 'float', d: 2, step: 0.1 }, { k: 'kcLen', label: 'KC length', t: 'int', d: 20 }, { k: 'kcMult', label: 'KC mult', t: 'float', d: 1.5, step: 0.1 }],
+    outputs: [{ k: 'v', label: 'Momentum', color: '#089981', type: 'hist', scheme: 'macd' }, { k: 'on', label: 'Squeeze on', color: '#f23645', w: 1, type: 'dots' }, { k: 'off', label: 'Squeeze off', color: '#787b86', w: 1, type: 'dots' }],
+    levels: [0],
+    calc(D, p) {
+      const { h, l, c } = D, n = c.length, bm = sma(c, p.bbLen), sd = stdev(c, p.bbLen), km = sma(c, p.kcLen), rng = sma(trueRange(h, l, c), p.kcLen);
+      const hh = highest(h, p.kcLen), ll = lowest(l, p.kcLen), base = map(c, (v, i) => v - ((hh[i] + ll[i]) / 2 + km[i]) / 2);
+      const val = linreg(base, p.kcLen, 0), on = F(n), off = F(n);
+      for (let i = 0; i < n; i++) {
+        if (!isNum(sd[i]) || !isNum(rng[i])) continue;
+        const sqz = bm[i] - p.bbMult * sd[i] > km[i] - p.kcMult * rng[i] && bm[i] + p.bbMult * sd[i] < km[i] + p.kcMult * rng[i];
+        if (sqz) on[i] = 0; else off[i] = 0;
+      }
+      return { v: val, on, off };
+    },
+  },
+  {
+    id: 'stc', name: 'Schaff Trend Cycle', short: 'STC', cat: 'Momentum', range: [0, 100],
+    inputs: [{ k: 'fast', label: 'Fast length', t: 'int', d: 23 }, { k: 'slow', label: 'Slow length', t: 'int', d: 50 }, { k: 'cycle', label: 'Cycle length', t: 'int', d: 10 }, { k: 'factor', label: 'Factor', t: 'float', d: 0.5, step: 0.05 }],
+    outputs: [{ k: 'v', label: 'STC', color: '#2962ff', w: 1.5 }], levels: [75, 25],
+    calc(D, p) {
+      const m = zip(ema(D.c, p.fast), ema(D.c, p.slow), (a, b) => a - b), n = m.length;
+      const stoch = (x) => { const hh = highest(x, p.cycle), ll = lowest(x, p.cycle); return map(x, (v, i) => !isNum(hh[i]) || !(hh[i] - ll[i] > 0) ? NaN : 100 * (v - ll[i]) / (hh[i] - ll[i])); };
+      const smooth = (x) => { const o = F(n); let prev = NaN; for (let i = 0; i < n; i++) { const v = x[i]; if (isNum(v)) prev = isNum(prev) ? prev + p.factor * (v - prev) : v; o[i] = prev; } return o; };
+      return { v: smooth(stoch(smooth(stoch(m)))) };
+    },
+  },
+  {
+    id: 'smi', name: 'Stochastic Momentum Index', short: 'SMI', cat: 'Momentum',
+    inputs: [{ k: 'k', label: '%K length', t: 'int', d: 10 }, { k: 'd', label: '%D length', t: 'int', d: 3 }, { k: 'e', label: 'EMA length', t: 'int', d: 3 }],
+    outputs: [{ k: 'v', label: 'SMI', color: '#2962ff', w: 1.5 }, { k: 'signal', label: 'SMI EMA', color: '#ff6d00', w: 1 }], levels: [40, 0, -40],
+    calc(D, p) {
+      const hh = highest(D.h, p.k), ll = lowest(D.l, p.k), ee = (x) => ema(ema(x, p.d), p.d);
+      const v = zip(ee(map(D.c, (c, i) => c - (hh[i] + ll[i]) / 2)), ee(zip(hh, ll, (a, b) => a - b)), (a, b) => b === 0 ? 0 : 200 * a / b);
+      return { v, signal: ema(v, p.e) };
+    },
+  },
+  {
+    id: 'klinger', name: 'Klinger Oscillator', short: 'KVO', cat: 'Volume',
+    inputs: [{ k: 'fast', label: 'Fast', t: 'int', d: 34 }, { k: 'slow', label: 'Slow', t: 'int', d: 55 }, { k: 'sig', label: 'Signal', t: 'int', d: 13 }],
+    outputs: [{ k: 'v', label: 'KVO', color: '#2962ff', w: 1.5, fmt: 'volume' }, { k: 'signal', label: 'Signal', color: '#43a047', w: 1, fmt: 'volume' }], levels: [0],
+    calc(D, p) { const x = source(D, 'hlc3'), sv = map(x, (v, i) => i === 0 ? NaN : v - x[i - 1] >= 0 ? D.v[i] : -D.v[i]); const k = zip(ema(sv, p.fast), ema(sv, p.slow), (a, b) => a - b); return { v: k, signal: ema(k, p.sig) }; },
+  },
+  {
+    id: 'ulcer', name: 'Ulcer Index', short: 'Ulcer', cat: 'Volatility',
+    inputs: [LEN(14), SRC()], outputs: [{ k: 'v', label: 'Ulcer', color: '#2962ff', w: 1.5 }],
+    calc(D, p) { const x = source(D, p.source), hh = highest(x, p.length); return { v: map(sum(map(x, (v, i) => (100 * (v - hh[i]) / hh[i]) ** 2), p.length), (s) => Math.sqrt(s / p.length)) }; },
+  },
+  {
+    id: 'rvol', name: 'Relative Volume', short: 'RVOL', cat: 'Volume',
+    inputs: [LEN(20)], outputs: [{ k: 'v', label: 'RVOL', color: '#2962ff', type: 'hist', scheme: 'rvol' }], levels: [1, 2],
+    calc(D, p) { const m = sma(D.v, p.length); return { v: zip(D.v, shiftBack(m, 1), (a, b) => b > 0 ? a / b : NaN) }; },
+  },
 ];
+
+function pivotLevels(kind, H, L, C) {
+  const R = H - L; let P = (H + L + C) / 3;
+  switch (kind) {
+    case 'Fibonacci': return { p: P, r1: P + 0.382 * R, r2: P + 0.618 * R, r3: P + R, s1: P - 0.382 * R, s2: P - 0.618 * R, s3: P - R };
+    case 'Woodie': P = (H + L + 2 * C) / 4; return { p: P, r1: 2 * P - L, r2: P + R, r3: H + 2 * (P - L), s1: 2 * P - H, s2: P - R, s3: L - 2 * (H - P) };
+    case 'Classic': return { p: P, r1: 2 * P - L, r2: P + R, r3: P + 2 * R, s1: 2 * P - H, s2: P - R, s3: P - 2 * R };
+    case 'Camarilla': return { p: P, r1: C + 1.1 * R / 12, r2: C + 1.1 * R / 6, r3: C + 1.1 * R / 4, s1: C - 1.1 * R / 12, s2: C - 1.1 * R / 6, s3: C - 1.1 * R / 4 };
+    default: return { p: P, r1: 2 * P - L, r2: P + R, r3: H + 2 * (P - L), s1: 2 * P - H, s2: P - R, s3: L - 2 * (H - P) };
+  }
+}
 
 function mfv(D) {
   return map(D.c, (c, i) => {

@@ -1,0 +1,150 @@
+#!/usr/bin/env node
+// nec — tiny CLI for the NotEnoughCharts paper-trading server. Built for AI agents:
+// short commands, compact one-line-per-item output, --json for raw data.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const HELP = `nec — NotEnoughCharts paper trading (no real money)
+
+  nec quote SYM [SYM…]                 last/bid/ask
+  nec bars SYM [interval] [n]          OHLCV, default 1h 20
+  nec ind SYM [interval] STUDY…        latest indicator values, e.g. nec ind BTCUSDT 15m rsi macd ema:50 bb:20:2
+  nec indicators                       list all indicator ids and inputs
+  nec search TEXT                      find symbols
+  nec account create NAME [--cash 10000] [--base EUR] [--leverage 1] [--no-short] [--fee-bps 5] [--slippage-bps 2]
+  nec account use NAME | list | delete NAME | reset [--cash N]
+  nec status                           cash, equity, P&L, positions, open orders
+  nec buy SYM QTY [--limit P] [--stop P] [--tp P] [--sl P] [--tif gtc|day|ioc] [--note TEXT]
+  nec sell SYM QTY [...same]           (QTY can be "€500" or "500eur" to size by money)
+  nec close [SYM|all]                  market-close positions
+  nec orders [--all] | cancel ID|all | fills [n] | equity
+  nec board                            leaderboard of all accounts
+  nec markets | sim SYM [--speed X] [--vol V] [--tps N] [--pause|--resume]
+  nec replay SYM [interval] [--speed BARS_PER_SEC] [--bars N]
+  nec watch SYM [seconds]              stream ticks
+
+Symbols: BTCUSDT (Binance live), SIM:FAST (simulated, 20 ticks/s), AAPL / VOW3.DE / 4751.JP (stocks).
+Global: --json  --as NAME (act as another saved account)  NEC_URL (default http://127.0.0.1:8787)`;
+
+const argv = process.argv.slice(2);
+const flags = {}, pos = [];
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a.startsWith('--')) { const k = a.slice(2); const nx = argv[i + 1]; if (nx != null && !nx.startsWith('--')) { flags[k] = nx; i++; } else flags[k] = true; }
+  else pos.push(a);
+}
+const CFG_DIR = process.env.NEC_HOME || path.join(os.homedir(), '.nec'), CFG = path.join(CFG_DIR, 'config.json');
+const cfg = (() => { try { return JSON.parse(fs.readFileSync(CFG, 'utf8')); } catch (e) { return { accounts: {} }; } })();
+const saveCfg = () => { fs.mkdirSync(CFG_DIR, { recursive: true }); fs.writeFileSync(CFG, JSON.stringify(cfg, null, 2), { mode: 0o600 }); };
+const BASE = (process.env.NEC_URL || cfg.url || 'http://127.0.0.1:8787').replace(/\/$/, '');
+const asName = flags.as || process.env.NEC_ACCOUNT || cfg.current;
+const me = () => {
+  if (process.env.NEC_ACCOUNT_ID && process.env.NEC_TOKEN) return { id: process.env.NEC_ACCOUNT_ID, token: process.env.NEC_TOKEN, name: asName };
+  const a = asName && cfg.accounts[asName]; if (!a) die(asName ? `no saved account "${asName}" — run: nec account create ${asName}` : 'no account selected — run: nec account create NAME');
+  return a;
+};
+function die(msg) { console.error('error: ' + msg); process.exit(1); }
+
+async function api(method, p, body, auth) {
+  let res;
+  try { res = await fetch(BASE + p, { method, headers: { 'content-type': 'application/json', ...(auth ? { authorization: 'Bearer ' + auth } : {}) }, body: body ? JSON.stringify(body) : undefined }); }
+  catch (e) { die(`cannot reach ${BASE} — is the server running? (node server/server.mjs)`); }
+  const j = await res.json().catch(() => ({ error: 'bad response ' + res.status }));
+  if (!res.ok) die(j.error || res.status);
+  return j;
+}
+const out = (j, text) => { if (flags.json) console.log(JSON.stringify(j, null, 0)); else console.log(typeof text === 'function' ? text(j) : text); };
+const n = (x, d) => x == null ? '—' : (Math.abs(x) >= 1000 ? x.toLocaleString('en-US', { maximumFractionDigits: d ?? 2 }) : (+x).toFixed(d ?? (Math.abs(x) >= 1 ? 2 : 6)));
+const pct = (x) => x == null ? '—' : (x >= 0 ? '+' : '') + n(x) + '%';
+const qf = (x) => String(+(+x).toFixed(6));
+const sgn = (x) => (x >= 0 ? '+' : '') + n(x);
+const time = (t) => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ');
+
+function orderBody(side) {
+  const [sym, q] = [pos[1], pos[2]]; if (!sym || !q) die(`usage: nec ${side} SYM QTY [--limit P] [--stop P]`);
+  const money = String(q).match(/^(?:€|eur)?([\d.]+)(?:€|eur)?$/i);
+  const b = { symbol: sym, side };
+  if (/€|eur/i.test(q) && money) b.notional = +money[1]; else b.qty = +q;
+  for (const k of ['limit', 'stop', 'tp', 'sl']) if (flags[k] != null) b[k] = +flags[k];
+  if (flags.tif) b.tif = flags.tif; if (flags.note) b.note = flags.note; if (flags.type) b.type = flags.type;
+  return b;
+}
+const fmtOrder = (o) => `${o.id} ${o.side.toUpperCase()} ${qf(o.qty)} ${o.symbol} ${o.type}${o.limit ? ' lim ' + n(o.limit) : ''}${o.stop ? ' stop ' + n(o.stop) : ''} → ${o.status}${o.avgFill ? ' @ ' + n(o.avgFill) : ''}${o.reason ? ' (' + o.reason + ')' : ''}${o.waiting ? ' (' + o.waiting + ')' : ''}`;
+const fmtStatus = (s) => [
+  `${s.name} [${s.base}] equity ${n(s.equity)} (${pct(s.returnPct)}) cash ${n(s.cash)} uPnL ${sgn(s.unrealized)} rPnL ${sgn(s.realized)} fees ${n(s.fees)} maxDD ${n(s.maxDrawdownPct)}% bp ${n(s.buyingPower)}`,
+  ...s.positions.map((p) => `  POS ${p.symbol} ${qf(p.qty)} @ ${n(p.avg)} now ${n(p.price)} ${p.ccy} value ${n(p.value)} uPnL ${sgn(p.unrealized)} (${pct(p.unrealizedPct)})${p.stale ? ' [no live quote]' : ''}`),
+  ...s.openOrders.map((o) => '  ORD ' + fmtOrder(o)),
+  s.positions.length || s.openOrders.length ? '' : '  (flat, no open orders)',
+].filter(Boolean).join('\n');
+
+const cmd = pos[0];
+switch (cmd) {
+  case undefined: case 'help': case '-h': console.log(HELP); break;
+  case 'quote': {
+    if (!pos[1]) die('usage: nec quote SYM [SYM…]');
+    const j = await api('GET', '/api/quote?symbols=' + encodeURIComponent(pos.slice(1).join(',')));
+    const qs = j.quotes || [j];
+    out(j, qs.map((q) => q.error ? `${q.symbol} error: ${q.error}` : `${q.symbol} ${n(q.last)} ${q.ccy} bid ${n(q.bid)} ask ${n(q.ask)} ${time(q.time)}${q.delayed ? ' (delayed)' : ''}`).join('\n'));
+    break;
+  }
+  case 'bars': {
+    const j = await api('GET', `/api/bars?symbol=${encodeURIComponent(pos[1] || die('usage: nec bars SYM [interval] [n]'))}&interval=${pos[2] || '1h'}&limit=${pos[3] || 20}`);
+    out(j, `${j.symbol} ${j.interval} (${j.ccy}) time,open,high,low,close,volume\n` + j.bars.map((b) => [time(b.time), n(b.open), n(b.high), n(b.low), n(b.close), Math.round(b.volume)].join(',')).join('\n'));
+    break;
+  }
+  case 'ind': case 'indicators': {
+    if (cmd === 'indicators' || !pos[1]) { const j = await api('GET', '/api/indicators/list'); out(j, j.indicators.map((d) => `${d.id.padEnd(11)} ${d.name}${d.overlay ? ' (overlay)' : ''} | ${d.inputs.join(' ')} | out: ${d.outputs.join(',')}`).join('\n')); break; }
+    const ivs = ['1s', '5s', '15s', '1m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w', '1M'];
+    let iv = '1h', studies = pos.slice(2); if (ivs.includes(pos[2])) { iv = pos[2]; studies = pos.slice(3); }
+    const j = await api('GET', `/api/indicators?symbol=${encodeURIComponent(pos[1])}&interval=${iv}&last=${flags.last || 3}&studies=${encodeURIComponent((studies.length ? studies : ['rsi', 'macd']).join(','))}`);
+    out(j, `${j.symbol} ${j.interval} close ${j.close.map((x) => n(x)).join(' → ')}  (last ${j.close.length} bars, newest right)\n` + j.studies.map((s) => s.error ? `${s.spec}: error ${s.error}` : `${s.spec.padEnd(10)} ` + Object.entries(s.outputs).map(([k, v]) => `${k}=${v.map((x) => x == null ? '—' : n(x, Math.abs(x) < 1 ? 4 : 2)).join('→')}`).join('  ')).join('\n'));
+    break;
+  }
+  case 'search': { const j = await api('GET', '/api/search?q=' + encodeURIComponent(pos.slice(1).join(' '))); out(j, j.results.map((r) => `${r.id.padEnd(22)} ${r.type || ''} ${r.name || ''}`).join('\n') || 'no results'); break; }
+  case 'account': {
+    const sub = pos[1];
+    if (sub === 'create') {
+      const name = pos[2] || die('usage: nec account create NAME');
+      const j = await api('POST', '/api/accounts', { name, cash: flags.cash ? +flags.cash : undefined, base: flags.base, leverage: flags.leverage ? +flags.leverage : undefined, allowShort: !flags['no-short'], feeBps: flags['fee-bps'] != null ? +flags['fee-bps'] : undefined, slippageBps: flags['slippage-bps'] != null ? +flags['slippage-bps'] : undefined });
+      cfg.accounts[name] = { id: j.id, token: j.token, name }; cfg.current = name; cfg.url = BASE; saveCfg();
+      out(j, `created ${name} (${j.id}) with ${n(j.cash)} ${j.base}; now active. Token saved in ${CFG}`);
+    } else if (sub === 'use') { const name = pos[2]; if (!cfg.accounts[name]) die(`unknown saved account ${name}. Saved: ${Object.keys(cfg.accounts).join(', ') || 'none'}`); cfg.current = name; saveCfg(); console.log('active account: ' + name); }
+    else if (sub === 'list' || !sub) { const j = await api('GET', '/api/accounts'); out(j, j.accounts.map((a) => `${a.name === cfg.current ? '*' : ' '} ${a.name.padEnd(16)} ${a.id} equity ${n(a.equity)} ${a.base} ${pct(a.returnPct)}${cfg.accounts[a.name] ? '' : '  (no token here)'}`).join('\n') || 'no accounts'); }
+    else if (sub === 'delete') { const a = cfg.accounts[pos[2]] || die('unknown saved account'); await api('DELETE', '/api/accounts/' + a.id, null, a.token); delete cfg.accounts[pos[2]]; if (cfg.current === pos[2]) delete cfg.current; saveCfg(); console.log('deleted ' + pos[2]); }
+    else if (sub === 'reset') { const a = me(); const j = await api('POST', `/api/accounts/${a.id}/reset`, { cash: flags.cash ? +flags.cash : undefined }, a.token); out(j, fmtStatus); }
+    else die('usage: nec account create|use|list|delete|reset');
+    break;
+  }
+  case 'status': case 'positions': case 'balance': { const a = me(); const j = await api('GET', '/api/accounts/' + a.id); out(j, fmtStatus); break; }
+  case 'buy': case 'sell': { const a = me(); const j = await api('POST', `/api/accounts/${a.id}/orders`, orderBody(cmd), a.token); out(j, fmtOrder); break; }
+  case 'close': { const a = me(); const j = await api('POST', `/api/accounts/${a.id}/close`, pos[1] && pos[1] !== 'all' ? { symbol: pos[1] } : {}, a.token); out(j, j.orders.map(fmtOrder).join('\n') || 'nothing to close'); break; }
+  case 'orders': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/orders?status=${flags.all ? 'all' : 'open'}`); out(j, j.orders.map(fmtOrder).join('\n') || 'no open orders'); break; }
+  case 'cancel': { const a = me(); const j = await api('DELETE', `/api/accounts/${a.id}/orders` + (pos[1] && pos[1] !== 'all' ? '/' + pos[1] : ''), null, a.token); out(j, `canceled ${j.canceled}`); break; }
+  case 'fills': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/fills?limit=${pos[1] || 20}`); out(j, j.fills.map((f) => `${time(f.time)} ${f.side.toUpperCase()} ${qf(f.qty)} ${f.symbol} @ ${n(f.price)} fee ${n(f.fee)}${f.realized ? ' realized ' + sgn(f.realized) : ''}${f.note ? ' [' + f.note + ']' : ''}`).join('\n') || 'no fills'); break; }
+  case 'equity': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/equity`); out(j, j.equity.slice(-30).map((e) => `${time(e.t)} ${n(e.v)}`).join('\n')); break; }
+  case 'board': case 'leaderboard': { const j = await api('GET', '/api/leaderboard'); out(j, j.leaderboard.map((a, i) => `${i + 1}. ${a.name.padEnd(16)} ${pct(a.returnPct).padStart(8)} equity ${n(a.equity)} ${a.base} maxDD ${n(a.maxDrawdownPct)}% trades ${a.trades}${a.winRatePct != null ? ' win ' + n(a.winRatePct) + '%' : ''}`).join('\n') || 'no accounts'); break; }
+  case 'markets': { const j = await api('GET', '/api/markets'); out(j, j.markets.map((m) => `${m.symbol} speed ${m.speed}${m.unit ? ' ' + m.unit : 'x'}${m.paused ? ' PAUSED' : ''}${m.regime ? ' regime ' + m.regime : ''}${m.progress != null ? ' ' + Math.round(m.progress * 100) + '%' : ''}`).join('\n') || 'no simulated markets running'); break; }
+  case 'sim': {
+    const sym = pos[1] || die('usage: nec sim SIM:FAST [--speed 60] [--vol 1.5] [--tps 50] [--pause|--resume]');
+    const b = {}; for (const k of ['speed', 'vol', 'drift', 'tps', 'jumps', 'spreadBps']) if (flags[k] != null) b[k] = +flags[k];
+    if (flags.pause) b.paused = true; if (flags.resume) b.paused = false;
+    const j = await api('POST', '/api/markets/' + encodeURIComponent(sym.includes(':') ? sym : 'SIM:' + sym), b); out(j, JSON.stringify(j)); break;
+  }
+  case 'replay': {
+    const j = await api('POST', '/api/replay', { symbol: pos[1] || die('usage: nec replay SYM [interval] [--speed N]'), interval: pos[2] || '1m', speed: flags.speed ? +flags.speed : 10, bars: flags.bars ? +flags.bars : 2000 });
+    out(j, `replay running as ${j.id}: ${j.bars} bars at ${j.speed} bars/sec. Trade it like any symbol.`); break;
+  }
+  case 'watch': {
+    const sym = pos[1] || die('usage: nec watch SYM [seconds]'); const secs = +(pos[2] || 10);
+    const res = await fetch(`${BASE}/api/stream?symbols=${encodeURIComponent(sym)}&hz=${flags.hz || 5}`).catch(() => die('cannot reach ' + BASE));
+    const reader = res.body.getReader(), dec = new TextDecoder(); let buf = '';
+    setTimeout(() => { reader.cancel(); process.exit(0); }, secs * 1000);
+    for (;;) {
+      const { value, done } = await reader.read(); if (done) break; buf += dec.decode(value, { stream: true });
+      let i; while ((i = buf.indexOf('\n\n')) >= 0) { const chunk = buf.slice(0, i); buf = buf.slice(i + 2); const ev = chunk.match(/^event: (.+)$/m)?.[1], data = chunk.match(/^data: (.+)$/m)?.[1]; if (ev === 'tick') { const t = JSON.parse(data); console.log(flags.json ? data : `${new Date(t.t * 1000).toISOString().slice(11, 23)} ${t.s} ${n(t.p)} bid ${n(t.b)} ask ${n(t.a)}${t.v ? ' vol ' + t.v : ''}`); } }
+    }
+    break;
+  }
+  default: die(`unknown command "${cmd}". Run: nec help`);
+}

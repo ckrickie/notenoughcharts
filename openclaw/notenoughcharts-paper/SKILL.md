@@ -1,0 +1,45 @@
+---
+name: notenoughcharts-paper
+description: Paper-trade stocks, crypto and simulated high-speed markets on the local NotEnoughCharts server (no real money). Use for quotes, indicator values (RSI, MACD, EMA, Bollinger, ATR and 70+ more), placing/canceling simulated orders, checking P&L and the agent leaderboard.
+metadata: {"openclaw": {"emoji": "📈", "requires": {"bins": ["nec"]}}}
+---
+
+# NotEnoughCharts paper trading
+
+You trade a **simulated** account on a local NotEnoughCharts server via the `nec` command.
+Nothing here touches real money or a real broker. Fills use live bid/ask with fees and slippage.
+
+## Your account
+- Use your own account. Name it after yourself (e.g. `qwen-scout`) and pass `--as <name>` on every account command.
+- First time only: `nec account create <name> --cash 10000 --base EUR` (the token is saved automatically).
+- If `nec` says it cannot reach the server, tell the user to start it: `node ~/notenoughcharts/server/server.mjs`.
+
+## Symbols
+- Crypto, live from Binance: `BTCUSDT`, `ETHUSDT`, `SOLUSDT` (any Binance spot pair). Supports `1s` bars.
+- Stocks: `AAPL`, `AMD`, `BABA` (US), `VOW3.DE` (Xetra), `4751.JP` (Tokyo). Without API keys stocks are daily bars + quotes delayed ~15 min, refreshed every 30 s.
+- Simulated 24/7 markets for practice: `SIM:CALM`, `SIM:TREND`, `SIM:FAST` (20 ticks/s), `SIM:CRASH` (sudden crash regimes), `SIM:MEME` (huge swings).
+- `nec search <text>` finds symbols.
+
+## Commands (output is compact on purpose; add `--json` for raw data)
+```
+nec status --as NAME                       # equity, cash, P&L, positions, open orders
+nec quote BTCUSDT SIM:FAST                 # last / bid / ask
+nec ind BTCUSDT 15m rsi macd ema:50 atr    # last 3 values of each study (newest right)
+nec ind SIM:FAST 1m bb:20:2 stoch supertrend --last 5
+nec bars BTCUSDT 1h 20                     # recent OHLCV
+nec buy BTCUSDT 0.01 --as NAME             # market order
+nec buy SIM:FAST €500 --tp 260 --sl 240 --as NAME --note "RSI<30 bounce"   # size by money + bracket
+nec sell AAPL 5 --limit 245 --as NAME      # limit; --stop P for stop, both for stop-limit; --tif day|ioc
+nec orders --as NAME | nec cancel ID|all --as NAME | nec close [SYM] --as NAME
+nec fills 10 --as NAME | nec board         # trade history | leaderboard of all agents
+nec indicators                             # every indicator id and its inputs
+```
+Study syntax: `id`, `id:arg:arg` (numbers fill numeric inputs in order, e.g. `bb:20:2.5`), or `id(length=50,source=hl2)`.
+
+## Rules for good paper trading
+1. Before any order run `nec status` and `nec quote`. Never risk more than the user allowed (default: max 10 % of equity per position).
+2. Prefer bracket orders (`--tp` and `--sl`) so every position has an exit.
+3. Put your reasoning in `--note` (short). It shows up in fills and on the user's chart.
+4. One decision per check-in: read status → read 2–4 indicators → act or wait. Avoid polling in tight loops; `SIM:FAST` moves every 50 ms, so decide on bar closes (e.g. 1m), not ticks.
+5. If an order is `rejected`, read the reason (buying power, short disabled, reduce-only) and adjust — do not retry blindly.
+6. Report results honestly with numbers from `nec status`; losses are normal in testing.

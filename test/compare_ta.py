@@ -68,3 +68,17 @@ for k,rv in ref.items():
     if flag=='XX ': bad+=1
     print(f"{flag}{k:16} ours={jv:14.6f} ref={rv:14.6f} rel={rel:.1e}")
 print('mismatches:', bad)
+
+# ---- v0.2 indicators (independent pandas implementations)
+ema = lambda s, n: s.ewm(span=n, adjust=False).mean()
+hh = c.rolling(14).max(); extra = {
+  'ulcer.v': L(np.sqrt((((c - hh) / hh * 100) ** 2).rolling(14).sum() / 14)),
+  'rvol.v': L(v / v.rolling(20).mean().shift(1)),
+}
+x = (h + l + c) / 3; sv = pd.Series(np.where(x.diff() >= 0, v, -v)).iloc[1:]; k = ema(sv, 34) - ema(sv, 55)
+extra['klinger.v'] = L(k); extra['klinger.signal'] = L(ema(k, 13))
+H = h.rolling(10).max(); Lo = l.rolling(10).min(); ee = lambda s: ema(ema(s, 3), 3); extra['smi.v'] = L(200 * ee(c - (H + Lo) / 2) / ee(H - Lo))
+d = pd.to_datetime(df.d); g = df.groupby(d.dt.to_period('W-SUN')).agg(H=('h', 'max'), Lw=('l', 'min'), C=('c', 'last')); pv = g.iloc[-2]; P = (pv.H + pv.Lw + pv.C) / 3
+extra['pivots.p'] = P; extra['pivots.r1'] = 2 * P - pv.Lw; extra['pivots.s1'] = 2 * P - pv.H
+for k2, rv in extra.items():
+    jv = js[k2]; rel = abs(jv - rv) / max(abs(rv), 1e-9); print(f"{'OK ' if rel < 1e-3 else 'XX '}{k2:16} ours={jv:14.6f} ref={rv:14.6f} rel={rel:.1e}")

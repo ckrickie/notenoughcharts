@@ -15,7 +15,7 @@ const app = await esbuild.build({
   } }],
 });
 const css = (await esbuild.transform(fs.readFileSync('src/style.css', 'utf8'), { loader: 'css', minify: true })).code;
-const lwc = fs.readFileSync('node_modules/lightweight-charts/dist/lightweight-charts.standalone.production.js', 'utf8');
+const lwc = fs.readFileSync('node_modules/lightweight-charts/dist/lightweight-charts.standalone.' + (process.env.NEC_DEBUG ? 'development' : 'production') + '.js', 'utf8');
 const safe = (s) => s.replace(/<\/script/gi, '<\\/script');
 const html = fs.readFileSync('src/index.html', 'utf8')
   .replace('/*CSS*/', () => css)

@@ -1,7 +1,9 @@
 // NotEnoughCharts — app shell. Incremental chart updates, worker-computed studies,
 // stale-while-revalidate data, drawings, persistent layout.
 import { INDICATORS, BY_ID, defaults, run } from './indicators.js';
-import { PROVIDERS, INTERVALS, ivSec, loadSeries, saveSeries, NetworkBlocked, lastFromCache } from './data.js';
+import { PROVIDERS, INTERVALS, ivSec, loadSeries, saveSeries, NetworkBlocked, lastFromCache, SERVER, api } from './data.js';
+import { BarBuilder, bucket } from './bars.js';
+import { createTrade } from './trade.js';
 import { Drawings, TOOLS } from './drawings.js';
 import WORKER_SRC from 'virtual:worker';
 
@@ -31,25 +33,30 @@ const study = (id, params = {}) => ({ uid: newUid(), id, params: Object.assign(d
 const DEFAULT_SETTINGS = {
   theme: 'dark', up: '#089981', down: '#f23645', grid: true, magnet: false, tz: 'exchange', priceLine: true, rightOffset: 6, scale: 'normal', legendValues: true,
 };
-const DEFAULT_LAYOUT = () => ({
+const DEFAULT_LAYOUT = () => SERVER ? {
+  src: 'nec', sym: 'BINANCE:BTCUSDT', iv: '1m', type: 'candles',
+  studies: [study('vol'), study('ema', { length: 20 }), study('ema', { length: 50 }), study('rsi')],
+  watch: ['BINANCE:BTCUSDT', 'BINANCE:ETHUSDT', 'SIM:FAST', 'SIM:CRASH', 'SIM:MEME', 'STOOQ:AMD.US', 'STOOQ:BABA.US', 'STOOQ:ACMR.US', 'STOOQ:TCEHY.US', 'STOOQ:VOW3.DE', 'STOOQ:4751.JP'].map((sym) => ({ src: 'nec', sym })),
+  settings: { ...DEFAULT_SETTINGS },
+} : {
   src: 'bn', sym: 'BTCUSDT', iv: '1h', type: 'candles',
   studies: [study('vol'), study('ema', { length: 20 }), study('ema', { length: 50 }), study('rsi')],
-  watch: [{ src: 'bn', sym: 'BTCUSDT' }, { src: 'bn', sym: 'ETHUSDT' }, { src: 'bn', sym: 'SOLUSDT' }, { src: 'td', sym: 'AAPL' }, { src: 'td', sym: 'QQQ' }, { src: 'demo', sym: 'AAPL' }],
+  watch: [{ src: 'bn', sym: 'BTCUSDT' }, { src: 'bn', sym: 'ETHUSDT' }, { src: 'sim', sym: 'SIM:FAST' }, { src: 'sim', sym: 'SIM:CRASH' }, { src: 'td', sym: 'AAPL' }, { src: 'td', sym: 'AMD' }, { src: 'demo', sym: 'AAPL' }],
   settings: { ...DEFAULT_SETTINGS },
-});
-let L = store.get('layout', null) || DEFAULT_LAYOUT();
+};
+let L = store.get(SERVER ? 'layout_srv' : 'layout', null) || DEFAULT_LAYOUT();
 L.settings = Object.assign({ ...DEFAULT_SETTINGS }, L.settings);
 L.studies = (L.studies || []).filter((s) => BY_ID[s.id]);
-const saveLayout = () => store.set('layout', L);
+const saveLayout = () => store.set(SERVER ? 'layout_srv' : 'layout', L);
 
 // ------------------------------------------------------------------ compute engine (worker + sync fallback)
 const engine = {
-  w: null, ver: 0, seq: 0, pending: new Map(), data: null,
+  w: null, ver: 0, seq: 0, gen: 0, pending: new Map(), data: null,
   init() {
     try {
       const url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
       this.w = new Worker(url);
-      this.w.onmessage = (e) => { const p = this.pending.get(e.data.seq); if (p) { this.pending.delete(e.data.seq); clearTimeout(p.timer); p.resolve(e.data.ver === this.ver ? e.data.results : null); } };
+      this.w.onmessage = (e) => { const p = this.pending.get(e.data.seq); if (p) { this.pending.delete(e.data.seq); clearTimeout(p.timer); p.resolve(p.gen === this.gen ? e.data.results : null); } };
       this.w.onerror = () => this.fail();
     } catch (e) { this.w = null; }
   },
@@ -62,7 +69,7 @@ const engine = {
     const seq = ++this.seq;
     return new Promise((resolve) => {
       const timer = setTimeout(() => { if (this.pending.has(seq)) { this.pending.delete(seq); resolve(this.sync(jobs)); } }, 2000);
-      this.pending.set(seq, { resolve, timer, jobs });
+      this.pending.set(seq, { resolve, timer, jobs, gen: this.gen });
       this.w.postMessage({ type: 'calc', ver: this.ver, seq, jobs });
     });
   },
@@ -74,7 +81,7 @@ const S = {
   stopStream: null, loadToken: 0, loadingMore: false, noMore: false, tool: 'cursor', draft: null,
   hoverIdx: null, perf: {}, blocked: false,
 };
-let chart, mainSeries, drawings;
+let chart, mainSeries, drawings, trade = null;
 
 // ------------------------------------------------------------------ theme & formatting
 const THEMES = {
@@ -138,7 +145,14 @@ function heikinAshi(bars) {
 const mainData = () => {
   const t = L.type;
   if (t === 'line' || t === 'area' || t === 'baseline') return S.bars.map((b) => ({ time: b.time, value: b.close }));
-  return t === 'ha' ? heikinAshi(S.bars) : S.bars;
+  // copies: the chart library must never hold the live bar objects we keep mutating
+  return t === 'ha' ? heikinAshi(S.bars) : S.bars.map((b) => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close }));
+};
+const mainPoint = (i) => {
+  const b = S.bars[i], t = L.type;
+  if (t === 'line' || t === 'area' || t === 'baseline') return { time: b.time, value: b.close };
+  if (t === 'ha') return heikinAshi(S.bars.slice(Math.max(0, i - 300), i + 1)).pop();
+  return { time: b.time, open: b.open, high: b.high, low: b.low, close: b.close };
 };
 
 function createChart() {
@@ -149,15 +163,81 @@ function createChart() {
 }
 
 function rebuildMainSeries() {
-  if (mainSeries) { if (drawings) mainSeries.detachPrimitive(drawings); chart.removeSeries(mainSeries); }
+  if (mainSeries) { if (drawings) mainSeries.detachPrimitive(drawings); mainSeries.detachPrimitive(overlayLayer); chart.removeSeries(mainSeries); }
   mainSeries = mainSeriesFor(L.type);
   if (S.bars.length) mainSeries.setData(mainData());
   if (!drawings) drawings = new Drawings({ timeToLogical, fmt: (p) => fmt(p) });
   mainSeries.attachPrimitive(drawings);
+  mainSeries.attachPrimitive(overlayLayer);
+  trade?.onMainSeries();
   // keep overlay studies above the main series on the price scale
   mainSeries.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: hasVolume() ? 0.22 : 0.08 } });
 }
 const hasVolume = () => L.studies.some((s) => s.id === 'vol' && !s.hidden);
+
+// ------------------------------------------------------------------ band fills + volume profile (drawn inside the chart's render loop)
+const overlayLayer = {
+  attached({ chart: c, series, requestUpdate }) { this.c = c; this.series = series; this.requestUpdate = requestUpdate; },
+  detached() { this.c = null; },
+  update() { this.requestUpdate?.(); },
+  updateAllViews() {},
+  paneViews() { return this._v ||= [{ zOrder: () => 'bottom', renderer: () => ({ draw: (t) => this.drawFills(t) }) }, { zOrder: () => 'normal', renderer: () => ({ draw: (t) => this.drawProfile(t) }) }]; },
+  range() { const r = this.c.timeScale().getVisibleLogicalRange(); return r ? [Math.floor(r.from) - 1, Math.ceil(r.to) + 1] : null; },
+  drawFills(target) {
+    if (!this.c || !S.bars.length) return; const rg = this.range(); if (!rg) return;
+    const ts = this.c.timeScale(), ser = this.series;
+    target.useMediaCoordinateSpace(({ context: ctx }) => {
+      for (const st of L.studies) {
+        const def = BY_ID[st.id]; if (!def.fills || st.hidden || !def.overlay) continue;
+        const r = S.results.get(st.uid); if (!r || r.error) continue;
+        for (const f of def.fills) {
+          const A = r.outputs[f.a], Bv = r.outputs[f.b]; if (!A || !Bv) continue;
+          if (!outStyle(st, def.outputs.find((o) => o.k === f.a)).visible) continue;
+          const sh = r.shift?.[f.a] || 0; let prev = null;
+          for (let i = rg[0]; i <= rg[1]; i++) {
+            const k = i - sh, a = A[k], b = Bv[k];
+            if (!(a === a) || !(b === b) || k < 0 || k >= A.length) { prev = null; continue; }
+            const x = ts.logicalToCoordinate(i), ya = ser.priceToCoordinate(a), yb = ser.priceToCoordinate(b);
+            if (x == null || ya == null || yb == null) { prev = null; continue; }
+            if (prev) {
+              ctx.fillStyle = f.color || ((prev.a + a) / 2 >= (prev.b + b) / 2 ? f.up : f.down);
+              ctx.beginPath(); ctx.moveTo(prev.x, prev.ya); ctx.lineTo(x, ya); ctx.lineTo(x, yb); ctx.lineTo(prev.x, prev.yb); ctx.closePath(); ctx.fill();
+            }
+            prev = { x, ya, yb, a, b };
+          }
+        }
+      }
+    });
+  },
+  drawProfile(target) {
+    if (!this.c || !S.bars.length) return;
+    const st = L.studies.find((x) => x.id === 'vpvr' && !x.hidden); if (!st) return;
+    const rg = this.range(); if (!rg) return; const p = st.params, n = S.bars.length;
+    const from = Math.max(0, rg[0]), to = Math.min(n - 1, rg[1]); if (to <= from) return;
+    let lo = Infinity, hi = -Infinity; for (let i = from; i <= to; i++) { const b = S.bars[i]; if (b.low < lo) lo = b.low; if (b.high > hi) hi = b.high; }
+    const rows = Math.max(5, p.rows | 0), step = (hi - lo) / rows || 1, up = new Float64Array(rows), dn = new Float64Array(rows);
+    for (let i = from; i <= to; i++) {
+      const b = S.bars[i], a = Math.max(0, Math.min(rows - 1, Math.floor((b.low - lo) / step))), z = Math.max(0, Math.min(rows - 1, Math.floor((b.high - lo) / step))), share = (b.volume || 0) / (z - a + 1);
+      for (let k = a; k <= z; k++) (b.close >= b.open ? up : dn)[k] += share;
+    }
+    let poc = 0, total = 0, max = 0; for (let k = 0; k < rows; k++) { const t = up[k] + dn[k]; total += t; if (t > max) { max = t; poc = k; } }
+    if (!max) return;
+    let va = up[poc] + dn[poc], loK = poc, hiK = poc; const need = total * p.va / 100;
+    while (va < need && (loK > 0 || hiK < rows - 1)) { const below = loK > 0 ? up[loK - 1] + dn[loK - 1] : -1, above = hiK < rows - 1 ? up[hiK + 1] + dn[hiK + 1] : -1; if (above >= below) va += up[++hiK] + dn[hiK]; else va += up[--loK] + dn[loK]; }
+    const ser = this.series, upC = L.settings.up, dnC = L.settings.down;
+    target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+      const W = mediaSize.width * p.width / 100, right = mediaSize.width;
+      for (let k = 0; k < rows; k++) {
+        const y1 = ser.priceToCoordinate(lo + k * step), y2 = ser.priceToCoordinate(lo + (k + 1) * step); if (y1 == null || y2 == null) continue;
+        const top = Math.min(y1, y2) + 0.5, hgt = Math.max(1, Math.abs(y2 - y1) - 1), inVA = k >= loK && k <= hiK;
+        const wu = W * up[k] / max, wd = W * dn[k] / max;
+        ctx.globalAlpha = inVA ? 0.5 : 0.22; ctx.fillStyle = upC; ctx.fillRect(right - wu - wd, top, wu, hgt); ctx.fillStyle = dnC; ctx.fillRect(right - wd, top, wd, hgt);
+      }
+      ctx.globalAlpha = 1; const yp = ser.priceToCoordinate(lo + (poc + 0.5) * step);
+      if (yp != null) { ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, yp); ctx.lineTo(right, yp); ctx.stroke(); ctx.fillStyle = '#ff9800'; ctx.font = '10px sans-serif'; ctx.fillText('POC ' + fmt(lo + (poc + 0.5) * step), 4, yp - 3); }
+    });
+  },
+};
 
 // time <-> logical index (handles drawings outside loaded data)
 function timeToLogical(t) {
@@ -200,11 +280,12 @@ function createStudyView(st) {
       s = chart.addSeries(LC.HistogramSeries, { color: sty.color, priceLineVisible: false, lastValueVisible: !def.overlay, visible: vis, ...fmtOpt }, pane);
     } else {
       s = chart.addSeries(LC.LineSeries, { color: sty.color, lineWidth: sty.w, priceLineVisible: false, lastValueVisible: !def.overlay && out === def.outputs[0],
-        crosshairMarkerVisible: false, visible: vis, ...(out.type === 'dots' ? { lineVisible: false, pointMarkersVisible: true, pointMarkersRadius: 1.5 } : {}), ...fmtOpt }, pane);
+        crosshairMarkerVisible: false, visible: vis, ...(out.step ? { lineType: 1 } : {}), ...(def.noScale ? { autoscaleInfoProvider: () => null } : {}), ...(out.type === 'dots' ? { lineVisible: false, pointMarkersVisible: true, pointMarkersRadius: 1.5 } : {}), ...fmtOpt }, pane);
     }
     view.series[out.k] = s;
   }
-  const first = view.series[def.outputs[0].k];
+  const first = def.outputs.length ? view.series[def.outputs[0].k] : null;
+  if (!first) { S.views.set(st.uid, view); return view; }
   for (const lv of def.levels || []) view.lines.push(first.createPriceLine({ price: lv, color: L.settings.theme === 'dark' ? '#4a4e5a' : '#b2b5be', lineWidth: 1, lineStyle: 2, axisLabelVisible: false }));
   if (def.range && !def.overlay) first.applyOptions({ autoscaleInfoProvider: (orig) => { const r = orig(); if (!r || !r.priceRange) return r; return { priceRange: { minValue: Math.min(def.range[0], r.priceRange.minValue), maxValue: Math.max(def.range[1], r.priceRange.maxValue) } }; } });
   S.views.set(st.uid, view);
@@ -228,7 +309,7 @@ function histColor(out, arr, i, sty) {
 function pointFor(st, def, out, arr, i, sh, sty) {
   const j = i + sh; if (j < 0) return null;
   const time = timeAt(j), v = arr[i];
-  if (!(v === v) || !isFinite(v)) return { time };
+  if (!(v === v) || !isFinite(v)) return out.sparse ? null : { time };
   if (def.special === 'volume' && out.type === 'hist') { const b = S.bars[i]; return { time, value: v, color: (b.close >= b.open ? L.settings.up : L.settings.down) + '70' }; }
   if (out.type === 'hist') return { time, value: v, color: histColor(out, arr, i, sty) };
   return { time, value: v };
@@ -240,9 +321,10 @@ function applyStudy(st, res, tail) {
     const s = view.series[out.k], arr = res.outputs[out.k]; if (!s || !arr) continue;
     const sh = res.shift?.[out.k] || 0, sty = outStyle(st, out);
     if (tail) {
-      for (const i of tail.newBar ? [n - 2, n - 1] : [n - 1]) {
+      const m = Math.min(arr.length, n);
+      for (const i of tail.newBar ? [m - 2, m - 1] : [m - 1]) {
         const pt = pointFor(st, def, out, arr, i, sh, sty); if (!pt) continue;
-        try { s.update(pt, i + sh <= tail.prevN - 1 + sh && i < n - 1); } catch (e) { try { s.update(pt); } catch (e2) {} }
+        try { s.update(pt); } catch (e) {}
       }
     } else {
       const data = []; for (let i = 0; i < arr.length; i++) { const pt = pointFor(st, def, out, arr, i, sh, sty); if (pt) data.push(pt); }
@@ -251,7 +333,13 @@ function applyStudy(st, res, tail) {
   }
 }
 
+let computing = false, recompute = null;
 async function computeStudies(list = L.studies, tail = null) {
+  if (tail) { if (computing) { recompute = recompute ? { newBar: recompute.newBar || tail.newBar, prevN: Math.min(recompute.prevN, tail.prevN) } : tail; return; } computing = true; }
+  try { await computeStudiesNow(list, tail); } finally { if (tail) { computing = false; if (recompute) { const r = recompute; recompute = null; if (r.newBar) { await computeStudiesNow(L.studies, null); } else computeStudies(L.studies, r); } } }
+  overlayLayer?.update();
+}
+async function computeStudiesNow(list, tail) {
   const jobs = list.filter((s) => !s.hidden).map((s) => ({ uid: s.uid, id: s.id, params: s.params }));
   const t0 = performance.now();
   const res = await engine.calc(jobs);
@@ -303,9 +391,12 @@ function rebuildAllStudies() {
 
 // ------------------------------------------------------------------ data loading
 function setBars(bars, meta, { keepRange = false } = {}) {
+  // data must be strictly ascending in time with no duplicates (the chart library asserts on it)
+  for (let i = 1; i < bars.length; i++) if (!(bars[i].time > bars[i - 1].time)) { const m = new Map(); for (const b of bars) m.set(b.time, b); bars = [...m.values()].sort((a, b) => a.time - b.time); break; }
   const t0 = performance.now();
   const prevRange = keepRange ? chart.timeScale().getVisibleLogicalRange() : null;
   S.bars = bars; S.meta = meta || {}; S.idx = new Map(bars.map((b, i) => [b.time, i]));
+  S.builder = new BarBuilder(ivSec(L.iv), 1e12); S.builder.list = S.bars; engine.gen++;
   S.step = bars.length > 2 ? Math.min(...bars.slice(-20).map((b, i, a) => i ? b.time - a[i - 1].time : Infinity)) : ivSec(L.iv);
   if (!isFinite(S.step) || S.step <= 0) S.step = ivSec(L.iv);
   const np = precisionFor(bars[bars.length - 1]?.close || 1);
@@ -315,12 +406,13 @@ function setBars(bars, meta, { keepRange = false } = {}) {
   if (!prevRange) { const n = bars.length, w = Math.max(40, Math.min(n, Math.round($('#chart').clientWidth / 7))); chart.timeScale().setVisibleLogicalRange({ from: n - w, to: n + L.settings.rightOffset }); }
   pushEngineData();
   drawings.set(store.get(drawKey(), []));
+  trade?.onSymbol();
   S.perf.setData = performance.now() - t0;
   renderHeader(); renderLegend(); updateLegendValues();
   return computeStudies();
 }
 function pushEngineData() {
-  const n = S.bars.length, d = { t: new Float64Array(n), o: new Float64Array(n), h: new Float64Array(n), l: new Float64Array(n), c: new Float64Array(n), v: new Float64Array(n), weekly: S.step >= 604800 };
+  const n = S.bars.length, d = { t: new Float64Array(n), o: new Float64Array(n), h: new Float64Array(n), l: new Float64Array(n), c: new Float64Array(n), v: new Float64Array(n), weekly: S.step >= 604800, sec: ivSec(L.iv) };
   S.bars.forEach((b, i) => { d.t[i] = b.time; d.o[i] = b.open; d.h[i] = b.high; d.l[i] = b.low; d.c[i] = b.close; d.v[i] = b.volume || 0; });
   engine.setData(d);
 }
@@ -331,7 +423,7 @@ async function load(src = L.src, sym = L.sym, iv = L.iv) {
   if (P.intervals.length && !P.intervals.includes(iv)) iv = P.intervals.includes('1d') ? '1d' : P.intervals[0];
   const token = ++S.loadToken;
   stopLive(); S.noMore = false;
-  L.src = src; L.sym = sym; L.iv = iv; saveLayout(); renderToolbar();
+  L.src = src; L.sym = sym; L.iv = iv; S.lastQuote = null; saveLayout(); renderToolbar();
   status('');
   let gotAny = false;
   try {
@@ -339,7 +431,7 @@ async function load(src = L.src, sym = L.sym, iv = L.iv) {
       key: store.get('tdkey', ''), maxAgeMs: intradayIv(iv) ? 5000 : 600000,
       onData: (r, fromCache) => {
         if (token !== S.loadToken || !r.bars.length) return;
-        if (r.sym && r.sym !== L.sym) { L.sym = r.sym; saveLayout(); }
+        if (r.sym && r.sym !== L.sym) { L.sym = r.sym; saveLayout(); renderToolbar(); }
         const first = !gotAny; gotAny = true;
         setBars(r.bars, r.meta, { keepRange: !first }).then(() => { if (!S.perf.firstPaint) { performance.mark('nec:ready'); S.perf.firstPaint = performance.measure('nec', 'nec:start', 'nec:ready').duration; } });
         if (!fromCache) saveSeries(src, L.sym, iv, r.bars, r.meta);
@@ -352,7 +444,7 @@ async function load(src = L.src, sym = L.sym, iv = L.iv) {
     if (token !== S.loadToken) return;
     if (e instanceof NetworkBlocked) {
       S.blocked = true;
-      if (!gotAny) { toast(inFrame() ? 'Live data is blocked inside claude.ai. Showing the offline demo. Open the GitHub Pages version for live prices.' : 'Could not reach the data service. Showing the offline demo.', 7000); return load('demo', 'AAPL', '1d'); }
+      if (!gotAny) { toast(inFrame() ? 'Live market data is blocked inside claude.ai, so this is a simulated live market. Open the GitHub Pages version or run the server for real prices.' : 'Could not reach the data service. Showing a simulated market.', 8000); return load('sim', 'SIM:FAST', '1m'); }
       toast('Offline: showing cached data');
     } else if (!gotAny) status(esc(e.message)); else toast(e.message, 5000);
   }
@@ -362,12 +454,33 @@ const inFrame = () => { try { return window.self !== window.top; } catch (e) { r
 
 function startLive() {
   const P = PROVIDERS[L.src];
-  if (P.stream && !S.blocked) S.stopStream = P.stream(L.sym, L.iv, onLiveBar);
+  if (P.stream && (!S.blocked || P.ticks)) S.stopStream = P.stream(L.sym, L.iv, (bar, q) => { onLiveBar(bar); if (q) { S.lastQuote = q; trade?.onQuote({ ...q, symbol: L.sym }); } }, onLiveTick);
   else if (L.src === 'td' && intradayIv(L.iv) && L.settings.tdPoll) liveTimer = setInterval(() => refreshTD(), 60000);
 }
 function stopLive() { S.stopStream?.(); S.stopStream = null; clearInterval(liveTimer); }
 async function refreshTD() {
   try { const r = await PROVIDERS.td.load(L.sym, L.iv, { key: store.get('tdkey', '') }); if (r.bars.length) setBars(r.bars, r.meta, { keepRange: true }); } catch (e) {}
+}
+// Tick providers (server, simulator): build bars locally, render at most once per frame.
+let tickDirty = null;
+function onLiveTick(t) {
+  if (!S.builder || !S.bars.length) return;
+  S.lastQuote = t; trade?.onQuote({ ...t, symbol: L.sym });
+  const prevN = S.bars.length, { isNew } = S.builder.add(t.time, t.last, t.size || 0);
+  let gap = false;
+  if (isNew) { const n = S.bars.length; S.idx.set(S.bars[n - 1].time, n - 1); gap = n > 1 && S.bars[n - 1].time - S.bars[n - 2].time > ivSec(L.iv) * 1.5 && ivSec(L.iv) < 86400; }
+  // after a gap (reconnect, market closed) redraw everything instead of patching the tail
+  tickDirty = tickDirty ? { newBar: tickDirty.newBar || isNew, prevN: gap ? -1 : Math.min(tickDirty.prevN, prevN) } : { newBar: isNew, prevN: gap ? -1 : prevN };
+  if (onLiveTick.raf) return;
+  onLiveTick.raf = requestAnimationFrame(() => {
+    onLiveTick.raf = 0; const tail = tickDirty; tickDirty = null; if (!tail) return;
+    const n = S.bars.length;
+    if (tail.prevN < n - 1) mainSeries.setData(mainData());
+    else { if (tail.newBar && n > 1) { try { mainSeries.update(mainPoint(n - 2)); } catch (e) {} } try { mainSeries.update(mainPoint(n - 1)); } catch (e) { mainSeries.setData(mainData()); } }
+    pushEngineData();
+    if (tail.prevN < S.bars.length - 1) computeStudies(); else computeStudies(L.studies, tail);
+    renderHeader(); if (S.hoverIdx == null) updateLegendValues();
+  });
 }
 let liveQueued = null;
 function onLiveBar(b) {
@@ -378,7 +491,7 @@ function onLiveBar(b) {
     const last = S.bars[n - 1]; if (bar.time < last.time) return;
     const prevN = n, newBar = bar.time > last.time;
     if (newBar) { S.bars.push(bar); S.idx.set(bar.time, n); } else S.bars[n - 1] = bar;
-    const md = mainData(); try { mainSeries.update(md[md.length - 1]); } catch (e) { mainSeries.setData(md); }
+    try { mainSeries.update(mainPoint(S.bars.length - 1)); } catch (e) { mainSeries.setData(mainData()); }
     pushEngineData();
     computeStudies(L.studies, { newBar, prevN });
     renderHeader(); if (S.hoverIdx == null) updateLegendValues();
@@ -387,7 +500,7 @@ function onLiveBar(b) {
 
 async function onRangeChange(r) {
   if (!r || r.from > 15 || S.loadingMore || S.noMore || !S.bars.length) return;
-  const P = PROVIDERS[L.src]; if (!['bn', 'td'].includes(L.src)) return;
+  const P = PROVIDERS[L.src]; if (!['bn', 'td', 'nec'].includes(L.src) || /^(SIM|REPLAY):/.test(L.sym)) return;
   S.loadingMore = true; const token = S.loadToken;
   try {
     const res = await P.load(L.sym, L.iv, { key: store.get('tdkey', ''), before: S.bars[0].time });
@@ -401,7 +514,7 @@ async function onRangeChange(r) {
 }
 
 // ------------------------------------------------------------------ header, legend
-const srcTag = (src) => ({ bn: 'Binance', td: 'Twelve Data', demo: 'Demo', csv: 'CSV' }[src] || src);
+const srcTag = (src, sym = '') => src === 'nec' ? ({ BINANCE: 'Binance', STOOQ: 'Stooq (delayed)', TD: 'Twelve Data', FH: 'Finnhub', SIM: 'Simulated', REPLAY: 'Replay' }[sym.split(':')[0]] || 'Server') : ({ bn: 'Binance', td: 'Twelve Data', demo: 'Demo', csv: 'CSV', sim: 'Simulated' }[src] || src);
 function renderHeader() {
   const b = S.bars, n = b.length; if (!n) return;
   const last = b[n - 1], prev = b[n - 2] || last, ch = last.close - prev.close, pct = (ch / prev.close) * 100;
@@ -415,7 +528,7 @@ function renderLegend() {
   const overlays = L.studies.filter((s) => BY_ID[s.id].overlay);
   const collapsed = store.get('lgCollapsed', window.innerWidth < 700 && overlays.length > 2);
   const main = h('div', { class: 'lg lg-main' + (collapsed ? ' collapsed' : ''), 'data-pane': 0 },
-    h('div', { class: 'lg-title' }, overlays.length ? h('button', { class: 'lg-fold', title: 'Show/hide indicator legend', onclick: (e) => { const c = !main.classList.contains('collapsed'); main.classList.toggle('collapsed', c); store.set('lgCollapsed', c); e.currentTarget.textContent = c ? `▸ ${overlays.length}` : '▾'; } }, collapsed ? `▸ ${overlays.length}` : '▾') : null, h('b', {}, L.sym), ' · ', INTERVALS.find((i) => i.id === L.iv)?.label || L.iv, ' · ', srcTag(L.src), S.meta.currency ? ' · ' + S.meta.currency : '', h('span', { class: 'lg-ohlc', id: 'lgOhlc' })));
+    h('div', { class: 'lg-title' }, overlays.length ? h('button', { class: 'lg-fold', title: 'Show/hide indicator legend', onclick: (e) => { const c = !main.classList.contains('collapsed'); main.classList.toggle('collapsed', c); store.set('lgCollapsed', c); e.currentTarget.textContent = c ? `▸ ${overlays.length}` : '▾'; } }, collapsed ? `▸ ${overlays.length}` : '▾') : null, h('b', {}, L.sym), ' · ', INTERVALS.find((i) => i.id === L.iv)?.label || L.iv, ' · ', srcTag(L.src, L.sym), S.meta.currency ? ' · ' + S.meta.currency : '', h('span', { class: 'lg-ohlc', id: 'lgOhlc' })));
   box.append(main);
   for (const st of overlays) main.append(legendRow(st));
   for (const st of paneStudies()) box.append(h('div', { class: 'lg lg-pane', 'data-uid': st.uid }, legendRow(st)));
@@ -529,6 +642,7 @@ const icon = {
   x: '<svg viewBox="0 0 24 24" width="14" height="14"><path stroke="currentColor" stroke-width="2" d="M6 6l12 12M18 6L6 18"/></svg>',
 };
 function renderToolbar() {
+  renderSimCtl();
   const P = PROVIDERS[L.src];
   const ivs = $('#ivs'); ivs.innerHTML = '';
   const allowed = P.intervals.length ? P.intervals : [];
@@ -540,6 +654,20 @@ function renderToolbar() {
   $('#typeSel').value = L.type;
   $('#symBtn').innerHTML = `<b>${esc(L.sym)}</b>`;
   renderWatch();
+}
+
+// ------------------------------------------------------------------ simulation speed control
+const isSimSym = () => /^(SIM|REPLAY):/.test(L.sym);
+async function renderSimCtl() {
+  const el = $('#simCtl'); if (!el) return;
+  if (!isSimSym() || !PROVIDERS[L.src].control) { el.style.display = 'none'; return; }
+  el.style.display = ''; el.innerHTML = '';
+  const P = PROVIDERS[L.src]; let info = null; try { info = await P.info(L.sym); } catch (e) {}
+  const replay = /^REPLAY:/.test(L.sym), speeds = replay ? [1, 10, 50, 200] : [1, 10, 60, 600];
+  const set = async (o) => { try { await P.control(L.sym, o); renderSimCtl(); } catch (e) { toast(e.message); } };
+  el.append(h('span', { class: 'muted small' }, replay ? 'Replay' : 'Speed'));
+  for (const sp of speeds) el.append(h('button', { class: 'iv' + (info && Math.round(info.speed) === sp ? ' on' : ''), title: replay ? sp + ' bars per second' : sp + '× real time', onclick: () => set({ speed: sp }) }, sp + (replay ? '/s' : '×')));
+  el.append(h('button', { class: 'iv', title: info?.paused ? 'Resume' : 'Pause', onclick: () => set({ paused: !info?.paused }) }, info?.paused ? '▶' : '⏸'));
 }
 
 // ------------------------------------------------------------------ modals
@@ -611,17 +739,25 @@ function openSymbolSearch() {
     h('b', {}, r.sym), h('span', { class: 'muted small ell' }, r.name || ''), h('span', { class: 'tag' }, (r.ex || srcTag(r.src)) + (r.type ? ' · ' + r.type : '')));
   const go = async () => {
     const s = q.value.trim(); const my = ++seq; results.innerHTML = '';
-    if (!s) { results.append(h('div', { class: 'cat' }, 'Watchlist'), ...L.watch.map((w) => row({ ...w, name: '', ex: srcTag(w.src) }))); return; }
+    if (!s) { results.append(h('div', { class: 'cat' }, 'Watchlist'), ...L.watch.map((w) => row({ ...w, name: '', ex: srcTag(w.src, w.sym) }))); return; }
     results.append(h('div', { class: 'muted pad' }, 'Searching…'));
-    const [cr, st] = await Promise.all([PROVIDERS.bn.search(s).catch(() => []), PROVIDERS.td.search(s, key).catch(() => [])]);
+    if (SERVER) {
+      const rs = await PROVIDERS.nec.search(s).catch((e) => { toast(e.message); return []; }); if (my !== seq) return; results.innerHTML = '';
+      const groups = {}; for (const r of rs) (groups[r.type || 'Other'] ||= []).push(r);
+      for (const [g, list] of Object.entries(groups)) results.append(h('div', { class: 'cat' }, g), ...list.map(row));
+      if (!rs.length) results.append(h('div', { class: 'muted pad' }, 'No results. Type an exact symbol and press Enter (e.g. VOW3.DE, 4751.JP, BTCUSDT, SIM:FAST).'));
+      return;
+    }
+    const [cr, st, sm] = await Promise.all([PROVIDERS.bn.search(s).catch(() => []), PROVIDERS.td.search(s, key).catch(() => []), PROVIDERS.sim.search(s)]);
     if (my !== seq) return; results.innerHTML = '';
+    if (sm.length) results.append(h('div', { class: 'cat' }, 'Simulated markets (work offline, high speed)'), ...sm.map(row));
     const stocks = st.length ? [h('div', { class: 'cat' }, 'Stocks, ETFs, FX · Twelve Data' + (key ? '' : ' (needs a free key to load charts)')), ...st.map(row)] : [];
     const crypto = cr.length ? [h('div', { class: 'cat' }, 'Crypto · Binance'), ...cr.map(row)] : [];
     const cryptoFirst = cr.length && cr[0].sym.startsWith(s.toUpperCase()) && (!st.length || st[0].type !== 'Common Stock' || cr[0].sym === s.toUpperCase() + 'USDT');
     results.append(...(cryptoFirst ? [...crypto, ...stocks] : [...stocks, ...crypto]));
-    if (!st.length && !cr.length) results.append(h('div', { class: 'muted pad' }, S.blocked ? 'Search needs network access. It is blocked inside claude.ai.' : 'No results. You can also type the exact symbol and press Enter.'));
+    if (!st.length && !cr.length && !sm.length) results.append(h('div', { class: 'muted pad' }, S.blocked ? 'Search needs network access. It is blocked inside claude.ai.' : 'No results. You can also type the exact symbol and press Enter.'));
   };
-  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const s = q.value.trim().toUpperCase(); if (!s) return; close(); const crypto = /(USDT|USDC|BTC|ETH|EUR)$/.test(s) && s.length > 5; load(crypto ? 'bn' : 'td', s, L.iv); } });
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const s = q.value.trim().toUpperCase(); if (!s) return; close(); if (SERVER) return load('nec', s, L.iv); if (/^SIM:/.test(s)) return load('sim', s, L.iv); const crypto = /(USDT|USDC|BTC|ETH|EUR)$/.test(s) && s.length > 5; load(crypto ? 'bn' : 'td', s, L.iv); } });
   const csvFile = h('input', { type: 'file', accept: '.csv,.txt,text/csv', onchange: (e) => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => importCSV(f.name.replace(/\.(csv|txt)$/i, ''), r.result); r.readAsText(f); } });
   const paste = h('textarea', { placeholder: 'Date,Open,High,Low,Close,Volume\n2026-11-20,352.87,354.34,340.56,342.56,80464200' });
   const nameIn = h('input', { type: 'text', placeholder: 'Name' });
@@ -629,7 +765,13 @@ function openSymbolSearch() {
   const csvBox = h('details', { class: 'csv' }, h('summary', {}, 'Import CSV (any broker/Yahoo/Stooq export)'),
     h('div', { class: 'form' }, csvFile, paste, h('div', { class: 'row' }, nameIn, h('button', { class: 'btn primary', onclick: () => importCSV(nameIn.value.trim() || 'CSV', paste.value) }, 'Chart it'))));
   const demoBtn = h('button', { class: 'btn', onclick: () => { close(); load('demo', 'AAPL', '1d'); } }, 'Offline demo (AAPL)');
-  const close = modal('Symbol search', h('div', {}, q, results, h('div', { class: 'row', style: 'margin-top:10px' }, demoBtn), csvBox), { wide: true });
+  const replayBox = SERVER ? (() => {
+    const sym = h('input', { type: 'text', placeholder: 'Symbol, e.g. BTCUSDT', value: L.sym.startsWith('BINANCE:') ? L.sym : '' }), iv = h('select', {}, ...['1m', '5m', '15m', '1h', '1d'].map((x) => h('option', { value: x }, x))), sp = h('input', { type: 'number', value: 20, min: 1, max: 2000 });
+    return h('details', { class: 'csv' }, h('summary', {}, 'Replay real history at high speed (for agent backtests)'), h('div', { class: 'form' },
+      h('label', {}, h('span', {}, 'Symbol'), sym), h('label', {}, h('span', {}, 'Bar interval'), iv), h('label', {}, h('span', {}, 'Bars per second'), sp),
+      h('button', { class: 'btn primary', onclick: async () => { try { const r = await api('POST', '/api/replay', { symbol: sym.value, interval: iv.value, speed: +sp.value, bars: 3000 }); close(); toast('Replay running as ' + r.id); load('nec', r.id, iv.value); } catch (e) { toast(e.message, 5000); } } }, 'Start replay')));
+  })() : null;
+  const close = modal('Symbol search', h('div', {}, q, results, h('div', { class: 'row', style: 'margin-top:10px' }, demoBtn), replayBox, csvBox), { wide: true });
   go(); setTimeout(() => q.focus(), 30);
 }
 
@@ -676,7 +818,7 @@ function renderWatch() {
   L.watch.forEach((w, i) => {
     const active = w.src === L.src && w.sym === L.sym;
     const row = h('div', { class: 'w-row' + (active ? ' on' : ''), onclick: (e) => { if (e.target.closest('.w-x')) return; load(w.src, w.sym, PROVIDERS[w.src].intervals.includes(L.iv) ? L.iv : '1d'); if (window.innerWidth < 900) toggleWatch(false); } },
-      h('div', {}, h('b', {}, w.sym), h('div', { class: 'muted small' }, srcTag(w.src))),
+      h('div', {}, h('b', {}, w.sym.replace(/^(BINANCE|STOOQ|TD|FH):/, '')), h('div', { class: 'muted small' }, srcTag(w.src, w.sym))),
       h('div', { class: 'w-px', 'data-w': i }), h('button', { class: 'w-x icon-btn', title: 'Remove', onclick: () => { L.watch.splice(i, 1); saveLayout(); renderWatch(); }, html: icon.x }));
     list.append(row);
   });
@@ -685,9 +827,13 @@ function renderWatch() {
 async function refreshWatchPrices() {
   const bn = L.watch.filter((w) => w.src === 'bn').map((w) => w.sym);
   let tk = {}; if (bn.length && !S.blocked) try { tk = await PROVIDERS.bn.tickers(bn); } catch (e) {}
+  let nq = {};
+  if (SERVER) { const syms = L.watch.filter((w) => w.src === 'nec').map((w) => w.sym); if (syms.length) try { const j = await api('GET', '/api/quote?symbols=' + encodeURIComponent(syms.join(','))); for (const x of j.quotes || [j]) if (!x.error) nq[x.symbol] = x; } catch (e) {} }
   L.watch.forEach(async (w, i) => {
     const el = document.querySelector(`[data-w="${i}"]`); if (!el) return;
-    let q = w.src === 'bn' ? tk[w.sym] : null; if (!q) q = await lastFromCache(w.src, w.sym, '1d');
+    let q = w.src === 'bn' ? tk[w.sym] : null;
+    if (w.src === 'nec' && nq[w.sym]) { const x = nq[w.sym], b = w.sym === L.sym && S.bars.length > 1 ? S.bars[S.bars.length - 2].close : null; q = { last: x.last, chg: b ? (x.last / b - 1) * 100 : 0 }; }
+    if (w.src === 'sim') { const m = PROVIDERS.sim.market(w.sym), b = m.bars(86400, 2); q = { last: m.quote.last, chg: b.length > 1 ? (m.quote.last / b[0].close - 1) * 100 : 0 }; } if (!q) q = await lastFromCache(w.src, w.sym, '1d');
     if (q) el.innerHTML = `<div>${fmt(q.last, precisionFor(q.last))}</div><div class="${q.chg >= 0 ? 'up' : 'down'} small">${q.chg >= 0 ? '+' : ''}${q.chg.toFixed(2)}%</div>`;
   });
 }
@@ -710,6 +856,9 @@ function buildUI() {
   $('#setBtn').onclick = openSettings;
   $('#snapBtn').onclick = snapshot;
   $('#watchBtn').onclick = () => toggleWatch();
+  trade = createTrade({ h, icon, fmt: (x, d) => fmt(x, d), toast, modal, esc, store, server: SERVER, api, nec: PROVIDERS.nec, getL: () => L, getS: () => S, getMain: () => mainSeries, load: (src, sym) => load(src, sym, PROVIDERS[src].intervals.includes(L.iv) ? L.iv : '1m'), lastQuote: () => S.lastQuote || (S.bars.length ? (() => { const b = S.bars[S.bars.length - 1]; return { symbol: L.sym, last: b.close, bid: b.close, ask: b.close, time: b.time, ccy: S.meta.currency || 'USD' }; })() : null) });
+  for (const b of $('#sideTabs').children) b.onclick = () => { trade.setTab(b.dataset.tab); if (!document.body.classList.contains('watch-open')) toggleWatch(true); };
+  $('#tradeBtn').onclick = () => { trade.setTab('trade'); toggleWatch(true); };
   $('#addWatch').onclick = () => { if (L.watch.some((w) => w.src === L.src && w.sym === L.sym) || L.src === 'csv') return toast('Already in the watchlist'); L.watch.push({ src: L.src, sym: L.sym }); saveLayout(); renderWatch(); toast(L.sym + ' added'); };
   const typeSel = $('#typeSel'); for (const [v, l] of CHART_TYPES) typeSel.append(h('option', { value: v }, l));
   typeSel.onchange = () => { L.type = typeSel.value; saveLayout(); rebuildMainSeries(); };
@@ -737,10 +886,12 @@ function boot() {
   engine.init(); buildUI(); createChart(); bindDrawingPointer();
   for (const st of L.studies) createStudyView(st);
   layoutPanes(); renderToolbar(); renderLegend();
+  trade.render(); trade.start();
   if (L.src === 'csv') { L.src = 'demo'; L.sym = 'AAPL'; L.iv = '1d'; }
+  if (SERVER) { const map = (w) => w.src === 'bn' ? { src: 'nec', sym: 'BINANCE:' + w.sym } : w.src === 'td' ? { src: 'nec', sym: 'TD:' + w.sym } : w.src === 'sim' ? { src: 'nec', sym: w.sym } : w; Object.assign(L, map(L)); L.watch = L.watch.map(map); }
   load();
   // pane separator drags change pane heights; keep pane legends aligned
   $('#chart').addEventListener('pointerup', () => setTimeout(positionLegends, 30));
 }
 boot();
-window.NEC = { L, S, engine, live: onLiveBar, get chart() { return chart; }, addStudy, removeStudy, load, setTool };
+window.NEC = { L, S, engine, live: onLiveBar, tick: onLiveTick, get trade() { return trade; }, get chart() { return chart; }, addStudy, removeStudy, load, setTool };

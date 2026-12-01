@@ -54,6 +54,31 @@ body.watch-open #watch { width: 260px; }
 .w-px { text-align: right; font-variant-numeric: tabular-nums; }
 .w-x { opacity: 0; padding: 2px; } .w-row:hover .w-x { opacity: .7; }
 
+/* sidebar tabs + trading */
+body.watch-open #watch { width: 300px; }
+#watch { display: flex; flex-direction: column; }
+#watchList, #tradePanel { overflow-y: auto; flex: 1; }
+.tabs2 { display: flex; gap: 2px; } .tabs2 button { background: none; border: 0; padding: 5px 8px; border-radius: 4px; cursor: pointer; color: var(--muted); font-weight: 600; }
+.tabs2 button.on { color: var(--text); background: var(--bg3); }
+.trade-btn { background: var(--accent) !important; border-color: var(--accent) !important; color: #fff; font-weight: 600; }
+.tp { padding: 8px 10px 16px; display: flex; flex-direction: column; gap: 6px; }
+.tp select, .tp input { width: 100%; min-width: 0; }
+.tp .row > * { flex: 1; } .tp .row > .btn { flex: none; }
+.tp-sum { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-variant-numeric: tabular-nums; }
+.ticket { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.seg-b { border: 1px solid var(--line); background: var(--bg2); border-radius: 6px; padding: 6px; cursor: pointer; font-weight: 600; color: var(--muted); }
+.seg-b.buy.on { background: var(--up); border-color: var(--up); color: #fff; } .seg-b.sell.on { background: var(--down); border-color: var(--down); color: #fff; }
+.btn.buy { background: var(--up); border-color: var(--up); color: #fff; font-weight: 600; } .btn.sell { background: var(--down); border-color: var(--down); color: #fff; font-weight: 600; }
+.btn.wide { width: 100%; padding: 8px; }
+.tp-row { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; padding: 6px 2px; border-bottom: 1px solid var(--line); cursor: pointer; font-variant-numeric: tabular-nums; }
+.tp-row.ag { grid-template-columns: auto 1fr auto; }
+.tp-row .r { text-align: right; }
+.ag-pos { padding: 2px 0 4px 26px; cursor: pointer; }
+.pad0 { padding: 2px 0; }
+pre.code { background: var(--bg2); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 11.5px; white-space: pre-wrap; margin: 4px 0; }
+#simCtl { align-items: center; }
+
 /* legends */
 #legends { position: absolute; inset: 0; pointer-events: none; z-index: 3; }
 .lg { position: absolute; left: 8px; right: 70px; font-size: 12px; }
@@ -108,7 +133,8 @@ details.csv summary { cursor: pointer; color: var(--muted); margin-bottom: 8px; 
   .tsep { width: 1px; height: 24px; margin: 0 4px; }
   #watch { position: absolute; right: 0; top: 0; bottom: 44px; z-index: 30; box-shadow: var(--shadow); }
   #app { position: relative; }
-  body.watch-open #watch { width: 78vw; }
+  body.watch-open #watch { width: 88vw; }
+  .trade-btn { padding: 4px 8px; }
   .lg { right: 56px; font-size: 11.5px; }
   .lg-ohlc { display: block; margin-left: 0; }
   .lastpx { font-size: 12px; }

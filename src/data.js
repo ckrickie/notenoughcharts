@@ -3,14 +3,16 @@
 
 import { parseCSV } from './csv.js';
 import DEMO from './demo-data.js';
+import { SimMarket, SIM_PRESETS } from './sim.js';
 
 export const INTERVALS = [
+  { id: '1s', label: '1s', sec: 1 }, { id: '5s', label: '5s', sec: 5 }, { id: '15s', label: '15s', sec: 15 },
   { id: '1m', label: '1m', sec: 60 }, { id: '5m', label: '5m', sec: 300 }, { id: '15m', label: '15m', sec: 900 },
   { id: '30m', label: '30m', sec: 1800 }, { id: '1h', label: '1H', sec: 3600 }, { id: '2h', label: '2H', sec: 7200 },
   { id: '4h', label: '4H', sec: 14400 }, { id: '1d', label: '1D', sec: 86400 }, { id: '1w', label: '1W', sec: 604800 },
   { id: '1M', label: '1M', sec: 2592000 },
 ];
-export const ivSec = (iv) => (INTERVALS.find((i) => i.id === iv) || INTERVALS[7]).sec;
+export const ivSec = (iv) => (INTERVALS.find((i) => i.id === iv) || INTERVALS[10]).sec;
 
 export class NetworkBlocked extends Error {}
 
@@ -60,7 +62,7 @@ const twelve = {
 
 const BN = 'https://data-api.binance.vision/api/v3/';
 const binance = {
-  id: 'bn', label: 'Crypto · Binance', needsKey: false, live: true, intervals: ['1m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w', '1M'],
+  id: 'bn', label: 'Crypto · Binance', needsKey: false, live: true, intervals: ['1s', '1m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w', '1M'],
   norm(sym) { let s = sym.replace(/[\/\-_ :]/g, '').toUpperCase(); if (!/(USDT|USDC|FDUSD|EUR|BTC|ETH|BNB|TRY|BRL|JPY)$/.test(s)) s += 'USDT'; return s; },
   async load(sym, iv, { before } = {}) {
     const s = this.norm(sym);
@@ -81,7 +83,7 @@ const binance = {
     let ws, closed = false, retry = 0;
     const open = () => {
       ws = new WebSocket('wss://data-stream.binance.vision/ws/' + this.norm(sym).toLowerCase() + '@kline_' + iv);
-      ws.onmessage = (e) => { retry = 0; const k = JSON.parse(e.data).k; if (k) onBar({ time: k.t / 1000, open: +k.o, high: +k.h, low: +k.l, close: +k.c, volume: +k.v }); };
+      ws.onmessage = (e) => { retry = 0; const k = JSON.parse(e.data).k; if (k) onBar({ time: k.t / 1000, open: +k.o, high: +k.h, low: +k.l, close: +k.c, volume: +k.v }, { symbol: this.norm(sym), time: k.T / 1000, last: +k.c, bid: +k.c, ask: +k.c, ccy: 'USD' }); };
       ws.onclose = () => { if (!closed && retry < 8) setTimeout(open, 1000 * 2 ** retry++); };
     };
     try { open(); } catch (e) { return () => {}; }
@@ -111,7 +113,57 @@ const csv = {
   async add(name, text) { const bars = parseCSV(text); this.datasets[name] = bars; await cachePut('csv:' + name, { bars, ts: Date.now() }); return bars; },
 };
 
-export const PROVIDERS = { td: twelve, bn: binance, demo, csv };
+// ---- simulated markets running in the page (used when no server is available, e.g. inside claude.ai)
+const sim = {
+  id: 'sim', label: 'Simulated (in browser)', needsKey: false, live: true, ticks: true,
+  intervals: ['1s', '5s', '15s', '1m', '5m', '15m', '1h', '4h', '1d'],
+  markets: new Map(), timer: null, last: 0,
+  market(sym) {
+    const id = sym.startsWith('SIM:') ? sym : 'SIM:' + sym;
+    let m = this.markets.get(id);
+    if (!m) {
+      m = new SimMarket(id, { historyMinutes: 7 * 1440 }); this.markets.set(id, m);
+      if (!this.timer) { this.last = performance.now(); this.timer = setInterval(() => { const now = performance.now(), dt = Math.min(1, (now - this.last) / 1000); this.last = now; for (const x of this.markets.values()) x.step(dt); }, 50); }
+    }
+    return m;
+  },
+  async load(sym, iv) { const m = this.market(sym); return { bars: m.bars(ivSec(iv), 5000), meta: { currency: m.ccy, exchange: 'Simulated · ' + m.p.name, name: m.symbol }, sym: m.symbol }; },
+  async search(q) { const Q = q.toUpperCase(); return Object.entries(SIM_PRESETS).filter(([id, p]) => id.includes(Q) || p.name.toUpperCase().includes(Q) || 'SIM'.includes(Q)).map(([id, p]) => ({ src: 'sim', sym: id, name: p.name, ex: 'Simulated', type: p.tps + ' ticks/s' })); },
+  stream(sym, iv, onBar, onTick) { return this.market(sym).onTick((t) => onTick(t)); },
+  control(sym, opts) { return this.market(sym).set(opts); },
+  info(sym) { return this.market(sym).info(); },
+};
+
+// ---- NotEnoughCharts server (when the page is served by `node server/server.mjs`)
+export const SERVER = typeof window !== 'undefined' && window.NEC_SERVER ? window.NEC_SERVER : null;
+export async function api(method, path, body, token) {
+  let r;
+  try { r = await fetch(SERVER + path, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined }); }
+  catch (e) { throw new NetworkBlocked('Server not reachable.'); }
+  const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j;
+}
+const nec = {
+  id: 'nec', label: 'NotEnoughCharts server', needsKey: false, live: true, ticks: true,
+  intervals: ['1s', '5s', '15s', '1m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w', '1M'],
+  async load(sym, iv, { before } = {}) {
+    const j = await api('GET', `/api/bars?symbol=${encodeURIComponent(sym)}&interval=${iv}&limit=${before ? 1000 : 3000}${before ? '&before=' + before : ''}`);
+    return { bars: j.bars, meta: { currency: j.ccy, exchange: j.symbol.split(':')[0], name: j.symbol }, sym: j.symbol };
+  },
+  async search(q) { const j = await api('GET', '/api/search?q=' + encodeURIComponent(q)); return j.results.map((r) => ({ src: 'nec', sym: r.id, name: r.name, ex: r.id.split(':')[0], type: r.type })); },
+  es: null, handlers: {},
+  /** One EventSource per page: ticks for the current symbol plus all account events. */
+  stream(sym, iv, onBar, onTick) {
+    this.es?.close();
+    const es = this.es = new EventSource(SERVER + '/api/stream?accounts=*&hz=30&symbols=' + encodeURIComponent(sym));
+    es.addEventListener('tick', (e) => { const t = JSON.parse(e.data); onTick({ symbol: t.s, time: t.t, last: t.p, bid: t.b, ask: t.a, size: t.v }); });
+    for (const ev of ['fill', 'order', 'account']) es.addEventListener(ev, (e) => this.handlers[ev]?.(JSON.parse(e.data)));
+    return () => { es.close(); if (this.es === es) this.es = null; };
+  },
+  async control(sym, opts) { return api('POST', '/api/markets/' + encodeURIComponent(sym), opts); },
+  async info(sym) { const j = await api('GET', '/api/markets'); return j.markets.find((m) => m.symbol === sym); },
+};
+
+export const PROVIDERS = { td: twelve, bn: binance, demo, csv, sim, nec };
 
 /** Aggregate bars into larger buckets (weekly resample anchored on Monday). */
 export function resample(bars, sec) {
@@ -156,7 +208,7 @@ const unpack = (a) => { const out = []; for (let i = 0; i < a.length; i += 6) ou
  */
 export async function loadSeries(src, sym, iv, { key, onData, maxAgeMs } = {}) {
   const p = PROVIDERS[src]; const ck = `bars:${src}:${sym}:${iv}`;
-  if (src === 'csv' || src === 'demo') { const r = await p.load(sym, iv, { key }); onData?.(r, false); return r; }
+  if (['csv', 'demo', 'sim', 'nec'].includes(src)) { const r = await p.load(sym, iv, { key }); onData?.(r, false); return r; }
   const cached = await cacheGet(ck);
   if (cached) {
     onData?.({ bars: unpack(cached.bars), meta: cached.meta, sym: cached.sym || sym }, true);
@@ -168,7 +220,7 @@ export async function loadSeries(src, sym, iv, { key, onData, maxAgeMs } = {}) {
   return r;
 }
 export function saveSeries(src, sym, iv, bars, meta) {
-  if (src === 'csv' || src === 'demo') return;
+  if (['csv', 'demo', 'sim', 'nec'].includes(src)) return;
   cachePut(`bars:${src}:${sym}:${iv}`, { bars: pack(bars.slice(-5000)), meta, sym, ts: Date.now() });
 }
 export async function lastFromCache(src, sym, iv) {

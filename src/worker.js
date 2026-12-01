@@ -6,7 +6,7 @@ self.onmessage = (e) => {
   const m = e.data;
   if (m.type === 'set') { data = m.data; ver = m.ver; return; }
   if (m.type === 'calc') {
-    if (m.ver !== ver || !data) return;
+    if (!data) return; // always computes on the newest data it has
     const results = [], transfer = [];
     for (const job of m.jobs) {
       try {
