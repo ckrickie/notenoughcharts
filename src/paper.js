@@ -2,7 +2,7 @@
 // live bid/ask with fees and slippage, multi-currency P&L, shorts, leverage limits, stats.
 // Pure JS with no I/O: the server and the browser persist it with toJSON()/fromJSON().
 
-const r6 = (x) => Math.round(x * 1e6) / 1e6;
+const r6 = (x) => Math.abs(x) >= 0.01 || x === 0 ? Math.round(x * 1e6) / 1e6 : +x.toPrecision(8);
 const r2 = (x) => Math.round(x * 100) / 100;
 const rid = (p) => p + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
 
@@ -52,7 +52,8 @@ export class PaperBroker {
     const bid = q.bid ?? q.last, ask = q.ask ?? q.last;
     if (!(bid > 0) || !(ask > 0)) return [];
     const prev = this.quotes[q.symbol];
-    const quote = this.quotes[q.symbol] = { symbol: q.symbol, bid, ask, last: q.last ?? (bid + ask) / 2, time: q.time ?? this.now(), ccy: q.ccy || prev?.ccy || 'USD' };
+    const { size, ...extra } = q; // keep pool liquidity, token taxes and sellability for AMM tokens
+    const quote = this.quotes[q.symbol] = { ...extra, symbol: q.symbol, bid, ask, last: q.last ?? (bid + ask) / 2, time: q.time ?? this.now(), ccy: q.ccy || prev?.ccy || 'USD' };
     const fills = [];
     for (const a of Object.values(this.accounts)) {
       if (!a.orders.length && !a.positions[q.symbol]) continue;
@@ -138,6 +139,8 @@ export class PaperBroker {
   _try(a, o, q) {
     if (o.status !== 'open') return null;
     const buy = o.side === 'buy', mkt = buy ? q.ask : q.bid;
+    if (!buy && q.canSell === false) { this._close(a, o, 'rejected', 'honeypot: this token cannot be sold (transaction reverted)'); return null; }
+    if (!buy && q.liquidity && (a.positions[o.symbol]?.qty || 0) - o.qty < -1e-9) { this._close(a, o, 'rejected', 'cannot short a token that only trades on an AMM pool'); return null; }
     if ((o.type === 'stop' || o.type === 'stop_limit') && !o.triggered) {
       if (buy ? q.ask >= o.stop : q.bid <= o.stop) { o.triggered = true; o.triggeredAt = q.time; } else return null;
     }
@@ -148,13 +151,18 @@ export class PaperBroker {
       px = buy ? Math.min(o.limit, q.ask) : Math.max(o.limit, q.bid);
     }
     if (o.type === 'market' || o.type === 'stop') { const s = a.settings.slippageBps / 1e4; px = buy ? px * (1 + s) : px * (1 - s); }
-    px = r6(px);
+    if (q.liquidity > 0) { // constant-product pool: the bigger the order vs. liquidity, the worse the average price
+      const imp = 1 + (o.qty - o.filled) * px / q.liquidity; px = buy ? px * imp : px / imp;
+      if (o.limit != null && (o.type === 'limit' || o.type === 'stop_limit') && (buy ? px > o.limit : px < o.limit)) return null;
+    }
+    px = px >= 1 ? r6(px) : +px.toPrecision(8);
     if (!this._buyingPowerOk(a, o, px, q)) { this._close(a, o, 'rejected', 'insufficient buying power'); return null; }
     return this._fill(a, o, px, q);
   }
   _fill(a, o, px, q) {
     const fx = this.fx(q.ccy, a.base), qty = o.qty - o.filled, signed = o.side === 'buy' ? qty : -qty;
-    const notional = qty * px * fx, fee = r2(Math.max(a.settings.minFee, notional * a.settings.feeBps / 1e4));
+    const notional = qty * px * fx, tax = notional * ((o.side === 'buy' ? q.taxBuy : q.taxSell) || 0);
+    const fee = r2(Math.max(a.settings.minFee, notional * a.settings.feeBps / 1e4) + tax);
     const p = a.positions[o.symbol] || (a.positions[o.symbol] = { symbol: o.symbol, qty: 0, avg: 0, avgFx: fx, ccy: q.ccy, realized: 0, opened: q.time });
     let realized = 0;
     if (p.qty === 0 || Math.sign(p.qty) === Math.sign(signed)) { // open / add
@@ -173,7 +181,7 @@ export class PaperBroker {
     realized = r2(realized); p.realized = r2(p.realized + realized); a.realized = r2(a.realized + realized);
     a.cash = r2(a.cash - signed * px * fx - fee); a.fees = r2(a.fees + fee);
     o.filled = o.qty; o.avgFill = px; o.status = 'filled'; o.filledAt = q.time;
-    const fill = { id: rid('fil_'), order: o.id, symbol: o.symbol, side: o.side, qty, price: px, fee, realized, fx: r6(fx), ccy: q.ccy, time: q.time, note: o.note, positionAfter: p.qty };
+    const fill = { id: rid('fil_'), order: o.id, symbol: o.symbol, side: o.side, qty, price: px, fee, realized, fx: r6(fx), ccy: q.ccy, time: q.time, note: o.note, positionAfter: p.qty, ...(tax ? { tax: r2(tax) } : {}) };
     a.fills.push(fill); if (a.fills.length > 5000) a.fills.splice(0, a.fills.length - 5000);
     if (p.qty === 0) delete a.positions[o.symbol];
     this._remember(a, o); a.orders = a.orders.filter((x) => x !== o);

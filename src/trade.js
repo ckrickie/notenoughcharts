@@ -18,7 +18,7 @@ export function createTrade(ctx) {
   let saveT; const scheduleSave = () => { clearTimeout(saveT); saveT = setTimeout(() => { try { localStorage.setItem('nec_paper', JSON.stringify(local)); } catch (e) {} }, 500); };
 
   if (!server) {
-    local = new PaperBroker({ onEvent: (e) => { if (e.type === 'fill') { const f = e.fill; toast(`${f.side === 'buy' ? 'Bought' : 'Sold'} ${f.qty} ${f.symbol} @ ${fmt(f.price)}`); } scheduleSave(); schedule(); } });
+    local = new PaperBroker({ onEvent: (e) => { if (e.type === 'fill') { const f = e.fill; ctx.onLocalFill?.(f); toast(`${f.side === 'buy' ? 'Bought' : 'Sold'} ${f.qty} ${f.symbol} @ ${fmt(f.price)}`); } scheduleSave(); schedule(); } });
     try { local.load(JSON.parse(localStorage.getItem('nec_paper') || 'null')); } catch (e) {}
     if (!Object.keys(local.accounts).length) local.createAccount({ name: 'Me', cash: 10000, base: 'EUR' });
     if (!local.accounts[st.account]) st.account = Object.keys(local.accounts)[0];
@@ -43,6 +43,7 @@ export function createTrade(ctx) {
   function schedule() { if (pending) return; pending = true; setTimeout(() => { pending = false; refresh(); }, 150); }
   async function refresh() {
     try {
+      if (st.tab === 'memes') { st.memes = await ctx.memes(); const ae = document.activeElement; if (!(ae && box()?.contains(ae))) render(); return; }
       st.board = await B.board();
       if (!st.account || !st.board.some((a) => a.id === st.account)) { st.account = st.board.find((a) => B.canTrade(a.id))?.id || null; store.set('tradeAccount', st.account); }
       const ids = new Set([st.account, ...st.watched].filter(Boolean));
@@ -88,7 +89,7 @@ export function createTrade(ctx) {
     document.getElementById('addWatch').style.display = st.tab === 'watch' ? '' : 'none';
     const b = box(); b.style.display = st.tab === 'watch' ? 'none' : ''; if (st.tab === 'watch') return;
     b.innerHTML = '';
-    if (st.tab === 'trade') b.append(tradeView()); else b.append(agentsView());
+    if (st.tab === 'trade') b.append(tradeView()); else if (st.tab === 'memes') b.append(memesView()); else b.append(agentsView());
   }
   function tradeView() {
     const wrap = h('div', { class: 'tp' });
@@ -151,12 +152,13 @@ export function createTrade(ctx) {
       return wrap;
     }
     wrap.append(h('div', { class: 'muted small' }, 'Tick an account to show its trades and positions on the chart.'));
+    wrap.append(h('button', { class: 'btn small danger', title: 'Cancel all open orders and block new positions for every account', onclick: () => confirmBox('Activate the kill switch for ALL accounts? Open orders are canceled and no new positions can be opened until you release it per account (nec unkill).', async () => { try { const r = await api('POST', '/api/kill', {}); toast(`Kill switch on for ${r.killed} accounts`); refresh(); } catch (e) { toast(e.message); } }, 'Kill all') }, '⛔ Kill switch (all agents)'));
     st.board.forEach((a, i) => {
       const on = st.watched.has(a.id);
       wrap.append(h('label', { class: 'tp-row ag' },
         h('input', { type: 'checkbox', checked: on, onchange: (e) => { if (e.target.checked) st.watched.add(a.id); else st.watched.delete(a.id); store.set('watchAgents', [...st.watched]); loadFills(); refresh(); } }),
-        h('div', {}, h('b', {}, `${i + 1}. ${a.name}`), h('div', { class: 'muted small' }, `${fmt(a.equity, 2)} ${a.base} · ${a.trades} trades${a.winRatePct != null ? ' · ' + a.winRatePct + '% win' : ''} · DD ${a.maxDrawdownPct}%`)),
-        h('b', { class: 'r ' + (a.returnPct >= 0 ? 'up' : 'down') }, (a.returnPct >= 0 ? '+' : '') + a.returnPct.toFixed(2) + '%')));
+        h('div', {}, h('b', {}, `${i + 1}. ${a.name}${a.route === 'ibkr' ? ' · IBKR' : ''}${a.killed ? ' ⛔' : ''}`), h('div', { class: 'muted small' }, `${fmt(a.equity, 2)} ${a.base} · ${a.trades} trades${a.winRatePct != null ? ' · ' + a.winRatePct + '% win' : ''} · DD ${a.maxDrawdownPct}%`)),
+        h('b', { class: 'r ' + ((a.returnPct ?? 0) >= 0 ? 'up' : 'down') }, a.returnPct == null ? '—' : (a.returnPct >= 0 ? '+' : '') + a.returnPct.toFixed(2) + '%')));
       const s = st.summaries[a.id];
       if (on && s) for (const p of s.positions) wrap.append(h('div', { class: 'muted small ag-pos', onclick: () => goto(p.symbol) }, `↳ ${short(p.symbol)} ${+p.qty.toFixed(6)} @ ${fmt(p.avg)} (${p.unrealized >= 0 ? '+' : ''}${fmt(p.unrealized, 2)})`));
     });
@@ -164,9 +166,24 @@ export function createTrade(ctx) {
     wrap.append(h('div', { class: 'cat' }, 'Connect an agent'), h('pre', { class: 'code' }, 'bash scripts/install-openclaw.sh\nnec account create qwen-1 --cash 10000\nnec buy SIM:FAST €500 --tp 260 --sl 240 --as qwen-1'));
     return wrap;
   }
-  const short = (s) => s.replace(/^(BINANCE|STOOQ|TD|FH):/, '');
-  const goto = (sym) => ctx.load(server ? 'nec' : (sym.startsWith('SIM:') ? 'sim' : 'bn'), sym);
-  const confirmBox = (msg, yes) => { const close = modal('Are you sure?', h('div', {}, h('p', {}, msg), h('div', { class: 'row end' }, h('button', { class: 'btn', onclick: () => close() }, 'Cancel'), h('button', { class: 'btn danger', onclick: () => { close(); yes(); } }, 'Reset')))); };
+  function memesView() {
+    const wrap = h('div', { class: 'tp' });
+    wrap.append(h('div', { class: 'muted small' }, 'Simulated meme coins on an AMM pool. A new one launches every few minutes. Most of them rug. Fates stay hidden until they hit; the stats are your only hints.'));
+    const list = st.memes || [];
+    for (const c of list) {
+      const dead = c.status === 'dead', badge = dead ? '🪦' : c.status === 'moon' ? '🚀' : c.status === 'launch' ? '🆕' : c.status === 'fade' ? '📉' : '';
+      wrap.append(h('div', { class: 'tp-row meme' + (dead ? ' dead' : ''), onclick: () => goto(c.symbol) },
+        h('div', {}, h('b', {}, `${badge} ${c.symbol.slice(5)}`), h('div', { class: 'muted small' }, `${c.ageMin} min · liq ${fmt(c.liquidityEUR, 0)} € · ${c.holders} holders`),
+          h('div', { class: 'small' }, h('span', { title: 'Liquidity pool locked?' }, c.lpLocked ? '🔒 LP' : '🔓 LP'), ` · dev ${c.devWalletPct}% · tax ${c.buyTaxPct}/${c.sellTaxPct}%${c.renounced ? ' · renounced' : ''}`),
+          c.revealed ? h('div', { class: 'small ' + (c.revealed === 'moon' ? 'up' : 'down') }, 'Fate: ' + c.revealed + (c.events?.length ? ' — ' + c.events[c.events.length - 1].text : '')) : null),
+        h('b', { class: 'r ' + (c.changeFromLaunchPct >= 0 ? 'up' : 'down') }, (c.changeFromLaunchPct >= 0 ? '+' : '') + fmt(c.changeFromLaunchPct, 1) + '%'), h('span')));
+    }
+    if (!list.length) wrap.append(h('div', { class: 'muted small' }, 'Loading launchpad…'));
+    return wrap;
+  }
+  const short = (s) => s.replace(/^(BINANCE|STOOQ|TD|FH|ALP|IB):/, '');
+  const goto = (sym) => ctx.load(server ? 'nec' : (/^(SIM|MEME):/.test(sym) ? 'sim' : 'bn'), sym);
+  const confirmBox = (msg, yes, label = 'Reset') => { const close = modal('Are you sure?', h('div', {}, h('p', {}, msg), h('div', { class: 'row end' }, h('button', { class: 'btn', onclick: () => close() }, 'Cancel'), h('button', { class: 'btn danger', onclick: () => { close(); yes(); } }, label)))); };
   async function act(fn, okMsg) { try { const r = await fn(); if (okMsg) toast(okMsg); else if (r?.status) toast(`${r.side?.toUpperCase() || ''} ${r.qty ?? ''} → ${r.status}${r.avgFill ? ' @ ' + fmt(r.avgFill) : ''}`); } catch (e) { toast(e.message, 4000); } loadFills(); refresh(); }
   function newAccount() {
     const name = h('input', { type: 'text', placeholder: 'Name, e.g. manual or qwen-1' }), cash = h('input', { type: 'number', value: 10000 }), base = h('select', {}, ...['EUR', 'USD'].map((c) => h('option', { value: c }, c)));

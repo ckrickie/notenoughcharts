@@ -119,3 +119,20 @@ test('bar builder and resampling', () => {
   const w = bucket(Date.UTC(2026, 11, 3) / 1000, 604800); assert.equal(new Date(w * 1000).getUTCDay(), 1);
   assert.equal(resample(bb.bars, 300).length, 1);
 });
+
+test('meme coins: fates play out, honeypots cannot be sold, taxes and price impact', async () => {
+  const { MemeCoin, Launchpad } = await import('../src/memes.js');
+  const rug = new MemeCoin('MEME:RUGME', { seed: 1, now: 0, fate: 'rug', age: 0 });
+  rug.eventAt = rug.clock + 120; rug.fastForward(600);
+  assert.equal(rug.info().status, 'dead'); assert.equal(rug.info().revealed, 'rug'); assert.ok(rug.info().liquidityEUR < 500, 'liquidity pulled');
+  const hp = new MemeCoin('MEME:HONEY', { seed: 2, now: 0, fate: 'honeypot' });
+  const b = new PaperBroker(); const a = b.createAccount({ name: 'degen', cash: 1000, feeBps: 0, minFee: 0, slippageBps: 0 });
+  b.onQuote(hp.quote);
+  const buy = b.place(a.id, { symbol: 'MEME:HONEY', side: 'buy', notional: 100 }); assert.equal(buy.status, 'filled');
+  assert.ok(buy.avgFill > hp.quote.ask, 'price impact on the pool');
+  const sell = b.place(a.id, { symbol: 'MEME:HONEY', side: 'sell', qty: buy.qty }); assert.equal(sell.status, 'rejected'); assert.match(sell.reason, /honeypot/);
+  const taxed = new MemeCoin('MEME:TAX', { seed: 3, now: 0, fate: 'bleed' }); taxed.taxBuy = 0.05;
+  b.onQuote(taxed.quote); const t = b.place(a.id, { symbol: 'MEME:TAX', side: 'buy', notional: 100 });
+  const fill = b.fills(a.id).at(-1); assert.ok(fill.tax > 4 && fill.tax < 6, 'about 5% buy tax');
+  const lp = new Launchpad({ seed: 9, now: 1e9, everyMin: 1 }); const n = lp.coins.size; lp.step(61, 1); assert.equal(lp.coins.size, n + 1, 'new coin launched');
+});

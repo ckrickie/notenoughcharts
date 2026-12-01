@@ -20,6 +20,10 @@ a { color: #5b8def; }
 #top::-webkit-scrollbar { display: none; }
 .sym { background: none; border: 0; padding: 6px 8px; border-radius: 4px; cursor: pointer; font-size: 14px; white-space: nowrap; }
 .sym:hover, .icon-btn:hover, .iv:hover, .btn:hover, .tool:hover { background: var(--hover); }
+.feed { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 3px; vertical-align: 1px; letter-spacing: .04em; }
+.feed-live { background: rgba(8,153,129,.18); color: var(--up); } .feed-delayed { background: rgba(255,152,0,.18); color: #ff9800; } .feed-simulated { background: rgba(126,87,194,.2); color: #b39ddb; } .feed-eod { background: var(--bg3); color: var(--muted); }
+.modebox { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+.btn[disabled] { opacity: .5; cursor: not-allowed; }
 .lastpx { white-space: nowrap; font-size: 12.5px; padding-right: 6px; font-variant-numeric: tabular-nums; }
 .ivs { display: flex; gap: 1px; border-left: 1px solid var(--line); border-right: 1px solid var(--line); padding: 0 4px; }
 .iv { background: none; border: 0; padding: 6px 7px; border-radius: 4px; cursor: pointer; color: var(--text); white-space: nowrap; }
@@ -55,7 +59,7 @@ body.watch-open #watch { width: 260px; }
 .w-x { opacity: 0; padding: 2px; } .w-row:hover .w-x { opacity: .7; }
 
 /* sidebar tabs + trading */
-body.watch-open #watch { width: 300px; }
+body.watch-open #watch { width: 320px; }
 #watch { display: flex; flex-direction: column; }
 #watchList, #tradePanel { overflow-y: auto; flex: 1; }
 .tabs2 { display: flex; gap: 2px; } .tabs2 button { background: none; border: 0; padding: 5px 8px; border-radius: 4px; cursor: pointer; color: var(--muted); font-weight: 600; }
@@ -74,6 +78,8 @@ body.watch-open #watch { width: 300px; }
 .tp-row { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; padding: 6px 2px; border-bottom: 1px solid var(--line); cursor: pointer; font-variant-numeric: tabular-nums; }
 .tp-row.ag { grid-template-columns: auto 1fr auto; }
 .tp-row .r { text-align: right; }
+.tp-row.meme { grid-template-columns: 1fr auto 0; } .tp-row.meme.dead { opacity: .55; }
+.lg-meme { margin: 1px 0 3px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ag-pos { padding: 2px 0 4px 26px; cursor: pointer; }
 .pad0 { padding: 2px 0; }
 pre.code { background: var(--bg2); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 11.5px; white-space: pre-wrap; margin: 4px 0; }
@@ -137,7 +143,11 @@ details.csv summary { cursor: pointer; color: var(--muted); margin-bottom: 8px; 
   .trade-btn { padding: 4px 8px; }
   .lg { right: 56px; font-size: 11.5px; }
   .lg-ohlc { display: block; margin-left: 0; }
-  .lastpx { font-size: 12px; }
+  .feed { font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 3px; vertical-align: 1px; letter-spacing: .04em; }
+.feed-live { background: rgba(8,153,129,.18); color: var(--up); } .feed-delayed { background: rgba(255,152,0,.18); color: #ff9800; } .feed-simulated { background: rgba(126,87,194,.2); color: #b39ddb; } .feed-eod { background: var(--bg3); color: var(--muted); }
+.modebox { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+.btn[disabled] { opacity: .5; cursor: not-allowed; }
+.lastpx { font-size: 12px; }
   .sheet { width: 100vw !important; max-height: 90vh; border-radius: 12px 12px 0 0; align-self: flex-end; }
   .modal { align-items: flex-end; }
 }

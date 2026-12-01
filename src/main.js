@@ -116,7 +116,7 @@ function chartOptions() {
     timeScale: { borderColor: T.border, timeVisible: intraday(), secondsVisible: false, rightOffset: st.rightOffset, minBarSpacing: 0.5,
       tickMarkFormatter: (t, type) => { const d = new Date((t + tzShift()) * 1000); return type === 0 ? String(d.getUTCFullYear()) : type === 1 ? MONTHS[d.getUTCMonth()] : type === 2 ? String(d.getUTCDate()) : `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; } },
     crosshair: { mode: st.magnet ? 1 : 0, vertLine: { color: T.cross, labelBackgroundColor: T.border }, horzLine: { color: T.cross, labelBackgroundColor: T.border } },
-    localization: { timeFormatter: (t) => fmtTime(t, intraday()), priceFormatter: (p) => fmt(p) },
+    localization: { timeFormatter: (t) => fmtTime(t, intraday()) },
   };
 }
 
@@ -272,7 +272,7 @@ function createStudyView(st) {
   for (const out of def.outputs) {
     const sty = outStyle(st, out), vis = sty.visible && !st.hidden;
     let s;
-    const fmtOpt = out.fmt === 'volume' ? { priceFormat: { type: 'volume' } } : def.overlay ? {} : { priceFormat: { type: 'custom', formatter: fmtNum, minMove: 0.0001 } };
+    const fmtOpt = out.fmt === 'volume' ? { priceFormat: { type: 'volume' } } : def.overlay ? { priceFormat: { type: 'price', precision, minMove: 1 / 10 ** precision } } : { priceFormat: { type: 'custom', formatter: fmtNum, minMove: 0.0001 } };
     if (def.special === 'volume') {
       s = chart.addSeries(out.type === 'hist' ? LC.HistogramSeries : LC.LineSeries, { priceScaleId: 'vol', lastValueVisible: false, priceLineVisible: false, visible: vis, color: sty.color, lineWidth: sty.w, ...fmtOpt }, 0);
       s.priceScale().applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
@@ -402,7 +402,7 @@ function setBars(bars, meta, { keepRange = false } = {}) {
   const np = precisionFor(bars[bars.length - 1]?.close || 1);
   const precisionChanged = np !== precision; precision = np;
   chart.applyOptions({ timeScale: { timeVisible: intraday() } });
-  if (precisionChanged || L.type === 'baseline') rebuildMainSeries(); else mainSeries.setData(mainData());
+  if (precisionChanged) { rebuildMainSeries(); rebuildAllStudies(); } else if (L.type === 'baseline') rebuildMainSeries(); else mainSeries.setData(mainData());
   if (!prevRange) { const n = bars.length, w = Math.max(40, Math.min(n, Math.round($('#chart').clientWidth / 7))); chart.timeScale().setVisibleLogicalRange({ from: n - w, to: n + L.settings.rightOffset }); }
   pushEngineData();
   drawings.set(store.get(drawKey(), []));
@@ -519,7 +519,8 @@ function renderHeader() {
   const b = S.bars, n = b.length; if (!n) return;
   const last = b[n - 1], prev = b[n - 2] || last, ch = last.close - prev.close, pct = (ch / prev.close) * 100;
   $('#symBtn').innerHTML = `<b>${esc(L.sym)}</b>`;
-  $('#lastPx').innerHTML = `<span>${fmt(last.close)}</span> <span class="${ch >= 0 ? 'up' : 'down'}">${ch >= 0 ? '+' : ''}${fmt(ch)} (${ch >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
+  const feed = S.meta.feed || ({ bn: 'live', td: 'live', sim: 'simulated', demo: 'eod', csv: 'eod' }[L.src]) || '';
+  $('#lastPx').innerHTML = (feed ? `<span class="feed feed-${feed}" title="${{ live: 'Real-time prices', delayed: 'Prices delayed ~15 minutes (free data)', simulated: 'Simulated market', eod: 'End-of-day / static data' }[feed] || ''}">${{ live: 'LIVE', delayed: 'DELAYED', simulated: 'SIM', eod: 'EOD' }[feed] || feed}</span> ` : '') + `<span>${fmt(last.close)}</span> <span class="${ch >= 0 ? 'up' : 'down'}">${ch >= 0 ? '+' : ''}${fmt(ch)} (${ch >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
   document.title = `${L.sym} ${fmt(last.close)} · NotEnoughCharts`;
 }
 
@@ -530,6 +531,7 @@ function renderLegend() {
   const main = h('div', { class: 'lg lg-main' + (collapsed ? ' collapsed' : ''), 'data-pane': 0 },
     h('div', { class: 'lg-title' }, overlays.length ? h('button', { class: 'lg-fold', title: 'Show/hide indicator legend', onclick: (e) => { const c = !main.classList.contains('collapsed'); main.classList.toggle('collapsed', c); store.set('lgCollapsed', c); e.currentTarget.textContent = c ? `▸ ${overlays.length}` : '▾'; } }, collapsed ? `▸ ${overlays.length}` : '▾') : null, h('b', {}, L.sym), ' · ', INTERVALS.find((i) => i.id === L.iv)?.label || L.iv, ' · ', srcTag(L.src, L.sym), S.meta.currency ? ' · ' + S.meta.currency : '', h('span', { class: 'lg-ohlc', id: 'lgOhlc' })));
   box.append(main);
+  if (/^MEME:/.test(L.sym)) { const m = S.memeInfo; main.append(h('div', { class: 'lg-meme small' + (m?.status === 'dead' ? ' down' : ''), id: 'lgMeme' }, memeLine(m))); }
   for (const st of overlays) main.append(legendRow(st));
   for (const st of paneStudies()) box.append(h('div', { class: 'lg lg-pane', 'data-uid': st.uid }, legendRow(st)));
   positionLegends();
@@ -656,14 +658,21 @@ function renderToolbar() {
   renderWatch();
 }
 
+const memeLine = (m) => !m ? 'meme coin' : `${m.status === 'dead' ? '🪦 RUGGED · ' : m.status === 'moon' ? '🚀 ' : ''}liq ${fmt(m.liquidityEUR, 0)} € · mcap ${fmt(m.mcapEUR, 0)} € · ${m.lpLocked ? '🔒' : '🔓'} LP · dev ${m.devWalletPct}% · tax ${m.buyTaxPct}/${m.sellTaxPct}% · ${m.holders} holders · ${m.ageMin} min old`;
+setInterval(async () => { // keep the meme stats line fresh
+  if (!/^MEME:/.test(L.sym)) return;
+  try { S.memeInfo = SERVER ? await api('GET', '/api/memes/' + encodeURIComponent(L.sym)) : PROVIDERS.sim.market(L.sym).info(); const el = document.getElementById('lgMeme'); if (el) { el.textContent = memeLine(S.memeInfo); el.classList.toggle('down', S.memeInfo.status === 'dead'); } } catch (e) {}
+}, 1000);
+
 // ------------------------------------------------------------------ simulation speed control
-const isSimSym = () => /^(SIM|REPLAY):/.test(L.sym);
+const isSimSym = () => /^(SIM|REPLAY|MEME):/.test(L.sym);
 async function renderSimCtl() {
   const el = $('#simCtl'); if (!el) return;
   if (!isSimSym() || !PROVIDERS[L.src].control) { el.style.display = 'none'; return; }
   el.style.display = ''; el.innerHTML = '';
   const P = PROVIDERS[L.src]; let info = null; try { info = await P.info(L.sym); } catch (e) {}
   const replay = /^REPLAY:/.test(L.sym), speeds = replay ? [1, 10, 50, 200] : [1, 10, 60, 600];
+  if (/^MEME:/.test(L.sym) && info) S.memeInfo = info;
   const set = async (o) => { try { await P.control(L.sym, o); renderSimCtl(); } catch (e) { toast(e.message); } };
   el.append(h('span', { class: 'muted small' }, replay ? 'Replay' : 'Speed'));
   for (const sp of speeds) el.append(h('button', { class: 'iv' + (info && Math.round(info.speed) === sp ? ' on' : ''), title: replay ? sp + ' bars per second' : sp + '× real time', onclick: () => set({ speed: sp }) }, sp + (replay ? '/s' : '×')));
@@ -775,6 +784,20 @@ function openSymbolSearch() {
   go(); setTimeout(() => q.focus(), 30);
 }
 
+function dataModeBox() {
+  const box = h('div', { class: 'modebox' }, h('div', { class: 'muted small' }, 'Loading data mode…'));
+  const draw = async () => {
+    try {
+      const [m, ib] = await Promise.all([api('GET', '/api/mode'), api('GET', '/api/ibkr')]); box.innerHTML = '';
+      const btn = (mode, label) => h('button', { class: 'btn small' + (m.mode === mode ? ' primary' : ''), disabled: mode === 'live' && m.live.locked, title: mode === 'live' && m.live.locked ? m.live.reason : '', onclick: async () => { try { await api('POST', '/api/mode', { mode }); toast('Data mode: ' + mode); draw(); load(); } catch (e) { toast(e.message, 5000); } } }, label);
+      box.append(h('label', {}, h('span', {}, 'Stock data mode'), h('span', { class: 'row' }, btn('delayed', 'Delayed (free)'), btn('live', m.live.locked ? '🔒 Live' : 'Live'))),
+        h('p', { class: 'muted small' }, m.live.locked ? 'Live is locked: ' + m.live.reason : 'Live available through Interactive Brokers (real-time needs IBKR market data subscriptions; without them IBKR sends delayed prices).'),
+        h('p', { class: 'muted small' }, `IBKR gateway: ${ib.configured ? (ib.gateway.authenticated ? 'logged in' : ib.gateway.reachable ? 'reachable, not logged in' : 'not reachable') : 'not configured'} · Order routing: ${ib.trading.toUpperCase()}. ${ib.note}`));
+    } catch (e) { box.innerHTML = ''; box.append(h('div', { class: 'muted small' }, 'Could not read data mode: ' + e.message)); }
+  };
+  draw(); return box;
+}
+
 function openSettings() {
   const st = L.settings;
   const apply = (rebuild) => { saveLayout(); chart.applyOptions(chartOptions()); if (rebuild) { rebuildMainSeries(); rebuildAllStudies(); computeStudies(); } document.documentElement.dataset.theme = st.theme; renderLegend(); updateLegendValues(); };
@@ -797,6 +820,7 @@ function openSettings() {
     h('label', {}, h('span', {}, 'Time zone'), sel('tz', [['exchange', 'Exchange / UTC'], ['local', 'My local time (crypto)']])),
     h('label', {}, h('span', {}, 'Right margin (bars)'), h('input', { type: 'number', min: 0, max: 100, value: st.rightOffset, onchange: (e) => { st.rightOffset = +e.target.value || 0; apply(); } })),
     h('div', { class: 'cat' }, 'Data'),
+    SERVER ? dataModeBox() : null,
     h('label', {}, h('span', {}, h('span', {}, 'Twelve Data key '), h('a', { href: 'https://twelvedata.com/pricing', target: '_blank', rel: 'noopener' }, '(free)')), keyIn),
     h('label', {}, h('span', {}, 'Refresh stock intraday every 60s (uses API credits)'), chk('tdPoll')),
     h('p', { class: 'muted small' }, 'Crypto streams live from Binance (no key). Stocks, ETFs and FX come from Twelve Data. The free plan gives 800 requests a day and mostly covers US listings. Data is cached in your browser, so revisits load instantly.'),
@@ -856,7 +880,7 @@ function buildUI() {
   $('#setBtn').onclick = openSettings;
   $('#snapBtn').onclick = snapshot;
   $('#watchBtn').onclick = () => toggleWatch();
-  trade = createTrade({ h, icon, fmt: (x, d) => fmt(x, d), toast, modal, esc, store, server: SERVER, api, nec: PROVIDERS.nec, getL: () => L, getS: () => S, getMain: () => mainSeries, load: (src, sym) => load(src, sym, PROVIDERS[src].intervals.includes(L.iv) ? L.iv : '1m'), lastQuote: () => S.lastQuote || (S.bars.length ? (() => { const b = S.bars[S.bars.length - 1]; return { symbol: L.sym, last: b.close, bid: b.close, ask: b.close, time: b.time, ccy: S.meta.currency || 'USD' }; })() : null) });
+  trade = createTrade({ h, icon, fmt: (x, d) => fmt(x, d), toast, modal, esc, store, server: SERVER, api, nec: PROVIDERS.nec, getL: () => L, getS: () => S, memes: async () => SERVER ? (await api('GET', '/api/memes')).coins : PROVIDERS.sim.memes().list(), onLocalFill: (f) => { if (f.symbol.startsWith('MEME:')) try { PROVIDERS.sim.market(f.symbol).onTrade(f.side, f.qty * f.price); } catch (e) {} }, getMain: () => mainSeries, load: (src, sym) => load(src, sym, PROVIDERS[src].intervals.includes(L.iv) ? L.iv : '1m'), lastQuote: () => S.lastQuote || (S.bars.length ? (() => { const b = S.bars[S.bars.length - 1]; return { symbol: L.sym, last: b.close, bid: b.close, ask: b.close, time: b.time, ccy: S.meta.currency || 'USD' }; })() : null) });
   for (const b of $('#sideTabs').children) b.onclick = () => { trade.setTab(b.dataset.tab); if (!document.body.classList.contains('watch-open')) toggleWatch(true); };
   $('#tradeBtn').onclick = () => { trade.setTab('trade'); toggleWatch(true); };
   $('#addWatch').onclick = () => { if (L.watch.some((w) => w.src === L.src && w.sym === L.sym) || L.src === 'csv') return toast('Already in the watchlist'); L.watch.push({ src: L.src, sym: L.sym }); saveLayout(); renderWatch(); toast(L.sym + ' added'); };

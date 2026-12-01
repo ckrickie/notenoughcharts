@@ -4,6 +4,7 @@
 import { parseCSV } from './csv.js';
 import DEMO from './demo-data.js';
 import { SimMarket, SIM_PRESETS } from './sim.js';
+import { Launchpad } from './memes.js';
 
 export const INTERVALS = [
   { id: '1s', label: '1s', sec: 1 }, { id: '5s', label: '5s', sec: 5 }, { id: '15s', label: '15s', sec: 15 },
@@ -118,17 +119,25 @@ const sim = {
   id: 'sim', label: 'Simulated (in browser)', needsKey: false, live: true, ticks: true,
   intervals: ['1s', '5s', '15s', '1m', '5m', '15m', '1h', '4h', '1d'],
   markets: new Map(), timer: null, last: 0,
+  pad: null,
+  memes() { if (!this.pad) { this.pad = new Launchpad(); this._timer(); } return this.pad; },
+  _timer() { if (!this.timer) { this.last = performance.now(); this.timer = setInterval(() => { const now = performance.now(), dt = Math.min(1, (now - this.last) / 1000); this.last = now; for (const x of this.markets.values()) x.step(dt); this.pad?.step(dt); }, 50); } },
   market(sym) {
+    if (sym.startsWith('MEME:')) { const c = this.memes().get(sym); if (!c) throw new Error('This meme coin was delisted. Pick another one.'); c.pinned = true; return c; }
     const id = sym.startsWith('SIM:') ? sym : 'SIM:' + sym;
     let m = this.markets.get(id);
     if (!m) {
-      m = new SimMarket(id, { historyMinutes: 7 * 1440 }); this.markets.set(id, m);
-      if (!this.timer) { this.last = performance.now(); this.timer = setInterval(() => { const now = performance.now(), dt = Math.min(1, (now - this.last) / 1000); this.last = now; for (const x of this.markets.values()) x.step(dt); }, 50); }
+      m = new SimMarket(id, { historyMinutes: 7 * 1440 }); this.markets.set(id, m); this._timer();
     }
     return m;
   },
-  async load(sym, iv) { const m = this.market(sym); return { bars: m.bars(ivSec(iv), 5000), meta: { currency: m.ccy, exchange: 'Simulated · ' + m.p.name, name: m.symbol }, sym: m.symbol }; },
-  async search(q) { const Q = q.toUpperCase(); return Object.entries(SIM_PRESETS).filter(([id, p]) => id.includes(Q) || p.name.toUpperCase().includes(Q) || 'SIM'.includes(Q)).map(([id, p]) => ({ src: 'sim', sym: id, name: p.name, ex: 'Simulated', type: p.tps + ' ticks/s' })); },
+  async load(sym, iv) { const m = this.market(sym); return { bars: m.bars(ivSec(iv), 5000), meta: { currency: m.ccy, exchange: m.p ? 'Simulated · ' + m.p.name : 'Meme coin (simulated)', name: m.symbol }, sym: m.symbol }; },
+  async search(q) {
+    const Q = q.toUpperCase();
+    const sims = Object.entries(SIM_PRESETS).filter(([id, p]) => id.includes(Q) || p.name.toUpperCase().includes(Q) || 'SIM'.includes(Q)).map(([id, p]) => ({ src: 'sim', sym: id, name: p.name, ex: 'Simulated', type: p.tps + ' ticks/s' }));
+    const memes = this.memes().list().filter((c) => c.symbol.includes(Q) || 'MEME'.includes(Q) || 'RUG'.includes(Q)).map((c) => ({ src: 'sim', sym: c.symbol, name: `${c.status} · ${c.ageMin} min old · liq ${c.liquidityEUR} €`, ex: 'Meme coin', type: 'simulated' }));
+    return [...sims, ...memes];
+  },
   stream(sym, iv, onBar, onTick) { return this.market(sym).onTick((t) => onTick(t)); },
   control(sym, opts) { return this.market(sym).set(opts); },
   info(sym) { return this.market(sym).info(); },
@@ -147,7 +156,7 @@ const nec = {
   intervals: ['1s', '5s', '15s', '1m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w', '1M'],
   async load(sym, iv, { before } = {}) {
     const j = await api('GET', `/api/bars?symbol=${encodeURIComponent(sym)}&interval=${iv}&limit=${before ? 1000 : 3000}${before ? '&before=' + before : ''}`);
-    return { bars: j.bars, meta: { currency: j.ccy, exchange: j.symbol.split(':')[0], name: j.symbol }, sym: j.symbol };
+    return { bars: j.bars, meta: { currency: j.ccy, exchange: j.symbol.split(':')[0], name: j.symbol, feed: j.feed }, sym: j.symbol };
   },
   async search(q) { const j = await api('GET', '/api/search?q=' + encodeURIComponent(q)); return j.results.map((r) => ({ src: 'nec', sym: r.id, name: r.name, ex: r.id.split(':')[0], type: r.type })); },
   es: null, handlers: {},
@@ -155,12 +164,12 @@ const nec = {
   stream(sym, iv, onBar, onTick) {
     this.es?.close();
     const es = this.es = new EventSource(SERVER + '/api/stream?accounts=*&hz=30&symbols=' + encodeURIComponent(sym));
-    es.addEventListener('tick', (e) => { const t = JSON.parse(e.data); onTick({ symbol: t.s, time: t.t, last: t.p, bid: t.b, ask: t.a, size: t.v }); });
+    es.addEventListener('tick', (e) => { const t = JSON.parse(e.data); onTick({ symbol: t.s, time: t.t, last: t.p, bid: t.b, ask: t.a, size: t.v, delayed: !!t.d }); });
     for (const ev of ['fill', 'order', 'account']) es.addEventListener(ev, (e) => this.handlers[ev]?.(JSON.parse(e.data)));
     return () => { es.close(); if (this.es === es) this.es = null; };
   },
   async control(sym, opts) { return api('POST', '/api/markets/' + encodeURIComponent(sym), opts); },
-  async info(sym) { const j = await api('GET', '/api/markets'); return j.markets.find((m) => m.symbol === sym); },
+  async info(sym) { if (sym.startsWith('MEME:')) return api('GET', '/api/memes/' + encodeURIComponent(sym)); const j = await api('GET', '/api/markets'); return j.markets.find((m) => m.symbol === sym); },
 };
 
 export const PROVIDERS = { td: twelve, bn: binance, demo, csv, sim, nec };

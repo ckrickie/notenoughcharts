@@ -7,7 +7,9 @@ Fast, free, open-source TradingView-style charts. It also has a **paper-trading 
 - **Indicators run in a Web Worker**, and live ticks only patch the newest points. A typical layout on 5,000 bars recomputes in about 10 ms.
 - **High-speed markets:** 1s/5s/15s candles, Binance trade streams, and simulated markets ticking up to 25×/s that you can speed up to 600× real time. You can also replay real history at up to 2,000 bars per second.
 - **Paper trading:** market, limit, stop, stop-limit and bracket orders (take profit + stop loss), with fees, slippage, shorting, leverage limits, EUR/USD conversion, a leaderboard, and fills drawn on the chart.
-- **Built for AI agents:** a REST API, a compact `nec` CLI, and an OpenClaw skill.
+- **Built for AI agents:** a REST API, a compact `nec` CLI, and an OpenClaw skill. Risk limits and a kill switch are included.
+- **Meme coin launchpad** 🪦: simulated tokens on an AMM pool with hidden fates (rug pull, honeypot, soft rug, slow bleed, moon), buy/sell taxes and real price impact.
+- **Interactive Brokers ready:** market data and order routing through IBKR's Client Portal Gateway. **Locked by default**; can be unlocked for paper accounts only.
 
 ## Quick start
 
@@ -28,10 +30,50 @@ Without the server, `docs/index.html` still works on its own (GitHub Pages, or s
 | `AAPL`, `VOW3.DE`, `4751.JP`, `BABA` | Stooq | No key. **Daily bars + quotes delayed ~15 min**, refreshed every 30 s |
 | `TD:AAPL`, `TD:SAP:XETR` | Twelve Data | `TWELVEDATA_KEY` env var. Intraday stocks, 800 requests/day on the free plan |
 | `FH:AAPL` | Finnhub | `FINNHUB_KEY` env var. Real-time US stock trades via websocket (free plan) |
+| `ALP:AAPL` | Alpaca (free key) | Full-market US bars + real bid/ask, delayed 15 min |
+| `IB:VOW3.DE`, `IB:AAPL` | Interactive Brokers gateway | Delayed free, real-time with subscriptions |
+| `MEME:…` | Meme launchpad (simulated) | Rug pulls included |
 | `SIM:CALM` `SIM:TREND` `SIM:FAST` `SIM:CRASH` `SIM:MEME` | Built-in simulator | 24/7, 2–25 ticks/s, stochastic volatility, jumps, crash regimes, adjustable speed |
 | `REPLAY:…` | Replay of any symbol's history | `POST /api/replay`, from 1 to 2,000 bars/s |
 
 Bare US tickers resolve to Finnhub if `FINNHUB_KEY` is set, otherwise to Twelve Data if `TWELVEDATA_KEY` is set, otherwise to Stooq. Currency conversion uses the ECB's daily reference rates.
+
+## Data modes
+
+| Mode | What you get | Cost |
+|---|---|---|
+| **Delayed** (default) | Crypto real-time (Binance). Stocks ~15 min delayed: Stooq (daily, worldwide), or Alpaca's full-market SIP feed incl. real bid/ask if `ALPACA_KEY_ID`/`ALPACA_SECRET_KEY` are set (free account), or IBKR's free delayed data when the gateway is logged in | free |
+| **Live** 🔒 | Stocks through Interactive Brokers in real time | IBKR market data subscriptions |
+
+Live mode stays **locked** until the IBKR gateway is configured and logged in (`nec mode live`, or the switch in Settings). The chart header shows a **LIVE / DELAYED / SIM / EOD** badge for every symbol, so you always know what you're looking at.
+
+## Interactive Brokers (prepared, locked)
+
+1. Install Java and run IBKR's **Client Portal Gateway** on the same machine as NotEnoughCharts. Log in at `https://localhost:5000` (a paper account is fine).
+2. Start NotEnoughCharts with `IBKR_GATEWAY=https://localhost:5000`. Stocks like `AAPL`, `VOW3.DE`, `4751.JP` and `0700.HK` now come from IBKR: delayed for free, real-time with subscriptions. You can also write `SYMBOL@EXCHANGE` (e.g. `VOW3@IBIS`).
+3. **Order routing is OFF by default.** `NEC_IBKR_TRADING=paper` allows routing to IBKR **paper** accounts (IDs starting with `DU`) only. `NEC_IBKR_TRADING=live` would allow real-money accounts. Don't do that until a bot has proven itself on paper.
+4. Create a routed account: `nec account create ib-bot --ibkr DU1234567`. It gets safe default limits: max 1,000 € per order, 5,000 € per position, 3 % daily loss (then the kill switch fires), 10 orders/minute. Bracket orders go to IBKR as real parent/child orders, and IBKR's confirmation prompts are answered automatically.
+
+The IBKR client was tested against a mock gateway, not a real IBKR account. Expect small fixes on the first real connection.
+
+## Risk limits & kill switch
+
+Every account can have limits: `maxOrderEUR`, `maxPositionEUR`, `maxDailyLossPct`, `maxOrdersPerMin`, `allowedSymbols`. Orders that reduce or close a position always pass, so an agent can still get flat.
+```
+nec limits --max-order 500 --max-daily-loss 3 --max-orders-per-min 5 --as qwen-1
+nec kill --as qwen-1        # cancel its orders, block new positions
+nec kill --all              # every account (also the ⛔ button in the Agents tab)
+nec unkill --as qwen-1
+```
+
+## Meme coin launchpad 🪦
+
+`MEME:*` symbols are fully simulated tokens on a constant-product pool (x·y = k). A new one launches every few simulated minutes.
+- **Hidden fates:** rug pull (~40 %: dev dumps, liquidity pulled, −90 to −99 %), honeypot (price climbs, but you can't sell), soft rug (dev dumps in chunks), slow bleed, and the rare moon.
+- **Hints** like a real degen sees them: LP locked/unlocked, dev wallet %, buy/sell tax, holders, liquidity, age. They correlate with the fate, but noisily.
+- **Your own trades move the pool** (price impact grows with order size vs liquidity), taxes are charged, and AMM tokens can't be shorted.
+
+`nec memes` lists them; the **Memes** tab shows them in the app. Speed them up with `nec sim MEME:XYZ --speed 600`.
 
 ## Paper trading for AI agents
 
@@ -75,10 +117,18 @@ Everything is JSON and served at `http://127.0.0.1:8787` by default. Calls that 
 | GET | `/api/leaderboard` | all accounts ranked by return |
 | POST | `/api/markets/SIM:FAST` `{speed, vol, tps, jumps, paused}` | control simulated markets |
 | POST | `/api/replay` `{symbol, interval, speed, bars}` | start a replay market |
+| GET | `/api/memes`, `/api/memes/:symbol` | meme coin launchpad (public stats; fate hidden until it happens) |
+| GET/POST | `/api/mode` `{mode: delayed \| live}` | data mode (live locked without IBKR) |
+| GET | `/api/ibkr` | gateway status, trading lock, IBKR accounts |
+| POST | `/api/accounts` `{name, route: "ibkr", ibAccount, limits}` | IBKR-routed account (needs `NEC_IBKR_TRADING`) |
+| POST | `/api/accounts/:id/limits` | set risk limits (token) |
+| POST | `/api/accounts/:id/kill`, `/unkill`, `/api/kill` | kill switch |
 | GET | `/api/stream?symbols=A,B&accounts=*&hz=20` | Server-Sent Events: `tick`, `fill`, `order`, `account` |
 
 ### How fills work
 Market and stop orders fill at the current ask (buys) or bid (sells), plus slippage (default 2 bps). Limit orders fill when the market touches the limit, at the limit price or better. The fee is `max(minFee, notional × feeBps)`, by default 5 bps with a 1 € minimum. Bracket orders create a take-profit and a stop-loss that cancel each other. Day orders expire at the end of the UTC day. Account state is saved to `data/paper-state.json`.
+
+Meme coins also add AMM price impact and token taxes, and honeypot sells revert. Risk limits are checked before every order.
 
 **Not modeled:** order-book depth, partial fills, queue position, latency, exchange trading hours, corporate actions and borrow fees. Treat the results as a sanity check for strategies, not as proof that they would make money.
 

@@ -18,6 +18,8 @@ Nothing here touches real money or a real broker. Fills use live bid/ask with fe
 - Crypto, live from Binance: `BTCUSDT`, `ETHUSDT`, `SOLUSDT` (any Binance spot pair). Supports `1s` bars.
 - Stocks: `AAPL`, `AMD`, `BABA` (US), `VOW3.DE` (Xetra), `4751.JP` (Tokyo). Without API keys stocks are daily bars + quotes delayed ~15 min, refreshed every 30 s.
 - Simulated 24/7 markets for practice: `SIM:CALM`, `SIM:TREND`, `SIM:FAST` (20 ticks/s), `SIM:CRASH` (sudden crash regimes), `SIM:MEME` (huge swings).
+- Meme coin launchpad `MEME:*` (`nec memes`): simulated tokens where most rug. Check LP lock, dev wallet %, taxes and liquidity before buying, size small (your buy moves the price), and expect honeypots you cannot sell.
+- The chart badge / `feed` field says whether prices are LIVE, DELAYED (~15 min) or SIM. Never treat delayed stock prices as current.
 - `nec search <text>` finds symbols.
 
 ## Commands (output is compact on purpose; add `--json` for raw data)
@@ -43,3 +45,5 @@ Study syntax: `id`, `id:arg:arg` (numbers fill numeric inputs in order, e.g. `bb
 4. One decision per check-in: read status → read 2–4 indicators → act or wait. Avoid polling in tight loops; `SIM:FAST` moves every 50 ms, so decide on bar closes (e.g. 1m), not ticks.
 5. If an order is `rejected`, read the reason (buying power, short disabled, reduce-only) and adjust — do not retry blindly.
 6. Report results honestly with numbers from `nec status`; losses are normal in testing.
+7. Respect risk limits. A `risk:` rejection or `KILLED` status means stop opening positions and tell the user; you may only close positions. Never try to work around a kill switch.
+8. Accounts marked `[IBKR … paper]` route to Interactive Brokers' paper account; `[IBKR … REAL]` would be real money. Do not trade a REAL account unless the user explicitly told you to in this conversation.

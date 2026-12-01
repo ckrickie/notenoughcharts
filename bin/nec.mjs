@@ -21,10 +21,16 @@ const HELP = `nec — NotEnoughCharts paper trading (no real money)
   nec orders [--all] | cancel ID|all | fills [n] | equity
   nec board                            leaderboard of all accounts
   nec markets | sim SYM [--speed X] [--vol V] [--tps N] [--pause|--resume]
+  nec memes                            simulated meme coin launchpad (most of them rug)
+  nec limits [--max-order 500] [--max-position 2000] [--max-daily-loss 3] [--max-orders-per-min 10] [--symbols A,B]
+  nec kill [--all] | unkill            stop an account (or every account) from opening new positions
+  nec mode [delayed|live]              data mode (live is locked until IBKR is connected)
+  nec ibkr                             Interactive Brokers gateway + trading lock status
   nec replay SYM [interval] [--speed BARS_PER_SEC] [--bars N]
   nec watch SYM [seconds]              stream ticks
 
-Symbols: BTCUSDT (Binance live), SIM:FAST (simulated, 20 ticks/s), AAPL / VOW3.DE / 4751.JP (stocks).
+Symbols: BTCUSDT (Binance live), SIM:FAST (simulated, 20 ticks/s), MEME:… (rug-pull sim), AAPL / VOW3.DE / 4751.JP (stocks, delayed).
+IBKR-routed account: nec account create NAME --ibkr DU1234567 (needs NEC_IBKR_TRADING=paper on the server)
 Global: --json  --as NAME (act as another saved account)  NEC_URL (default http://127.0.0.1:8787)`;
 
 const argv = process.argv.slice(2);
@@ -72,7 +78,7 @@ function orderBody(side) {
 }
 const fmtOrder = (o) => `${o.id} ${o.side.toUpperCase()} ${qf(o.qty)} ${o.symbol} ${o.type}${o.limit ? ' lim ' + n(o.limit) : ''}${o.stop ? ' stop ' + n(o.stop) : ''} → ${o.status}${o.avgFill ? ' @ ' + n(o.avgFill) : ''}${o.reason ? ' (' + o.reason + ')' : ''}${o.waiting ? ' (' + o.waiting + ')' : ''}`;
 const fmtStatus = (s) => [
-  `${s.name} [${s.base}] equity ${n(s.equity)} (${pct(s.returnPct)}) cash ${n(s.cash)} uPnL ${sgn(s.unrealized)} rPnL ${sgn(s.realized)} fees ${n(s.fees)} maxDD ${n(s.maxDrawdownPct)}% bp ${n(s.buyingPower)}`,
+  `${s.killed ? '[KILLED: ' + s.killed + '] ' : ''}${s.route === 'ibkr' ? '[IBKR ' + s.ibAccount + (s.paper ? ' paper' : ' REAL') + '] ' : ''}${s.name} [${s.base}] equity ${n(s.equity)} (${pct(s.returnPct)}) cash ${n(s.cash)} uPnL ${sgn(s.unrealized)} rPnL ${sgn(s.realized)} fees ${n(s.fees)} maxDD ${n(s.maxDrawdownPct)}% bp ${n(s.buyingPower)}`,
   ...s.positions.map((p) => `  POS ${p.symbol} ${qf(p.qty)} @ ${n(p.avg)} now ${n(p.price)} ${p.ccy} value ${n(p.value)} uPnL ${sgn(p.unrealized)} (${pct(p.unrealizedPct)})${p.stale ? ' [no live quote]' : ''}`),
   ...s.openOrders.map((o) => '  ORD ' + fmtOrder(o)),
   s.positions.length || s.openOrders.length ? '' : '  (flat, no open orders)',
@@ -106,9 +112,9 @@ switch (cmd) {
     const sub = pos[1];
     if (sub === 'create') {
       const name = pos[2] || die('usage: nec account create NAME');
-      const j = await api('POST', '/api/accounts', { name, cash: flags.cash ? +flags.cash : undefined, base: flags.base, leverage: flags.leverage ? +flags.leverage : undefined, allowShort: !flags['no-short'], feeBps: flags['fee-bps'] != null ? +flags['fee-bps'] : undefined, slippageBps: flags['slippage-bps'] != null ? +flags['slippage-bps'] : undefined });
+      const j = await api('POST', '/api/accounts', { name, ...(flags.ibkr ? { route: 'ibkr', ibAccount: flags.ibkr === true ? undefined : flags.ibkr } : {}), cash: flags.cash ? +flags.cash : undefined, base: flags.base, leverage: flags.leverage ? +flags.leverage : undefined, allowShort: !flags['no-short'], feeBps: flags['fee-bps'] != null ? +flags['fee-bps'] : undefined, slippageBps: flags['slippage-bps'] != null ? +flags['slippage-bps'] : undefined });
       cfg.accounts[name] = { id: j.id, token: j.token, name }; cfg.current = name; cfg.url = BASE; saveCfg();
-      out(j, `created ${name} (${j.id}) with ${n(j.cash)} ${j.base}; now active. Token saved in ${CFG}`);
+      out(j, j.route === 'ibkr' ? `created ${name} → IBKR ${j.ibAccount} (${j.paper ? 'paper' : 'REAL MONEY'}); limits ${JSON.stringify(j.limits)}; now active.` : `created ${name} (${j.id}) with ${n(j.cash)} ${j.base}; now active. Token saved in ${CFG}`);
     } else if (sub === 'use') { const name = pos[2]; if (!cfg.accounts[name]) die(`unknown saved account ${name}. Saved: ${Object.keys(cfg.accounts).join(', ') || 'none'}`); cfg.current = name; saveCfg(); console.log('active account: ' + name); }
     else if (sub === 'list' || !sub) { const j = await api('GET', '/api/accounts'); out(j, j.accounts.map((a) => `${a.name === cfg.current ? '*' : ' '} ${a.name.padEnd(16)} ${a.id} equity ${n(a.equity)} ${a.base} ${pct(a.returnPct)}${cfg.accounts[a.name] ? '' : '  (no token here)'}`).join('\n') || 'no accounts'); }
     else if (sub === 'delete') { const a = cfg.accounts[pos[2]] || die('unknown saved account'); await api('DELETE', '/api/accounts/' + a.id, null, a.token); delete cfg.accounts[pos[2]]; if (cfg.current === pos[2]) delete cfg.current; saveCfg(); console.log('deleted ' + pos[2]); }
@@ -146,5 +152,16 @@ switch (cmd) {
     }
     break;
   }
+  case 'memes': { const j = await api('GET', '/api/memes'); out(j, j.coins.map((c) => `${c.symbol.padEnd(20)} ${c.status.padEnd(8)} ${String(c.ageMin).padStart(4)}m liq ${n(c.liquidityEUR, 0).padStart(8)}€ ${pct(c.changeFromLaunchPct).padStart(9)} LP ${c.lpLocked ? 'locked' : 'UNLOCKED'} dev ${c.devWalletPct}% tax ${c.buyTaxPct}/${c.sellTaxPct}% holders ${c.holders}${c.revealed ? ' → ' + c.revealed : ''}`).join('\n')); break; }
+  case 'limits': {
+    const a = me(); const map = { 'max-order': 'maxOrderEUR', 'max-position': 'maxPositionEUR', 'max-daily-loss': 'maxDailyLossPct', 'max-orders-per-min': 'maxOrdersPerMin', symbols: 'allowedSymbols' };
+    const b = {}; for (const [f, k] of Object.entries(map)) if (flags[f] != null) b[k] = flags[f] === 'off' ? null : flags[f];
+    if (!Object.keys(b).length) { const s = await api('GET', '/api/accounts/' + a.id); out(s, 'limits: ' + JSON.stringify(s.limits || {}) + (s.killed ? '  KILLED: ' + s.killed : '')); break; }
+    const j = await api('POST', `/api/accounts/${a.id}/limits`, b, a.token); out(j, 'limits: ' + JSON.stringify(j.limits)); break;
+  }
+  case 'kill': { if (flags.all) { const j = await api('POST', '/api/kill', {}); out(j, `kill switch on for ${j.killed} account(s)`); } else { const a = me(); const j = await api('POST', `/api/accounts/${a.id}/kill`, { reason: flags.reason || 'manual (cli)' }, a.token); out(j, `kill switch on for ${j.account}; ${j.canceled} orders canceled`); } break; }
+  case 'unkill': { const a = me(); const j = await api('POST', `/api/accounts/${a.id}/unkill`, {}, a.token); out(j, 'kill switch released'); break; }
+  case 'mode': { const j = pos[1] ? await api('POST', '/api/mode', { mode: pos[1] }) : await api('GET', '/api/mode'); out(j, `data mode: ${j.mode}${j.live.locked ? '  (live locked: ' + j.live.reason + ')' : '  (live available)'}`); break; }
+  case 'ibkr': { const j = await api('GET', '/api/ibkr'); out(j, `gateway: ${j.configured ? (j.gateway.authenticated ? 'logged in' : j.gateway.reachable ? 'reachable, not logged in' : 'not reachable') : 'not configured (IBKR_GATEWAY)'}\ntrading: ${j.trading.toUpperCase()} — ${j.note}${j.accounts ? '\naccounts: ' + j.accounts.map((a) => a.id + (a.paper ? ' (paper)' : ' (REAL)')).join(', ') : ''}`); break; }
   default: die(`unknown command "${cmd}". Run: nec help`);
 }

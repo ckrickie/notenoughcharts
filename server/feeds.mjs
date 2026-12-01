@@ -2,6 +2,8 @@
 // Symbol ids are "SOURCE:SYMBOL": BINANCE:BTCUSDT, STOOQ:VOW3.DE, TD:AAPL, FH:AAPL, SIM:FAST, REPLAY:...
 // Every source produces the same tick shape: {symbol, time, last, bid, ask, ccy, size}.
 import { SimMarket, ReplayMarket, SIM_PRESETS } from '../src/sim.js';
+import { Launchpad } from '../src/memes.js';
+import { IB_EXCHANGES } from './ibkr.mjs';
 import { resample } from '../src/bars.js';
 
 export const IV_SEC = { '1s': 1, '5s': 5, '15s': 15, '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '2h': 7200, '4h': 14400, '1d': 86400, '1w': 604800, '1M': 2592000 };
@@ -9,13 +11,16 @@ const BN_REST = 'https://data-api.binance.vision/api/v3/';
 const BN_WS = 'wss://data-stream.binance.vision/stream?streams=';
 const QUOTES = ['USDT', 'USDC', 'FDUSD', 'EUR', 'BTC', 'ETH', 'BNB', 'TRY', 'BRL', 'JPY'];
 const STOOQ_CCY = { us: 'USD', de: 'EUR', f: 'EUR', jp: 'JPY', hk: 'HKD', uk: 'GBP', pl: 'PLN', hu: 'HUF' };
+const IB_CCY = { IBIS: 'EUR', FWB: 'EUR', TGATE: 'EUR', SBF: 'EUR', AEB: 'EUR', BVME: 'EUR', TSEJ: 'JPY', SEHK: 'HKD', LSE: 'GBP', EBS: 'CHF', TSE: 'CAD', ASX: 'AUD' };
+const ALP_TF = { '1m': '1Min', '5m': '5Min', '15m': '15Min', '30m': '30Min', '1h': '1Hour', '2h': '2Hour', '4h': '4Hour', '1d': '1Day', '1w': '1Week', '1M': '1Month' };
 const FX_FALLBACK = { USD: 1.08, JPY: 163, HKD: 8.4, GBP: 0.85, CHF: 0.95, PLN: 4.3, HUF: 395, CNY: 7.8, TRY: 37, BRL: 6.2 }; // units per EUR, rough
 
 export class FeedError extends Error { constructor(msg, status = 400) { super(msg); this.status = status; } }
 
 export class FeedHub {
-  constructor({ tdKey = '', finnhubKey = '', fetch = globalThis.fetch, WebSocket = globalThis.WebSocket, log = () => {}, tdPollSec = 60, stooqPollSec = 30 } = {}) {
-    Object.assign(this, { tdKey, finnhubKey, fetch, WS: WebSocket, log, tdPollSec, stooqPollSec });
+  constructor({ tdKey = '', finnhubKey = '', alpacaKey = '', alpacaSecret = '', ibkr = null, mode = 'delayed', fetch = globalThis.fetch, WebSocket = globalThis.WebSocket, log = () => {}, tdPollSec = 60, stooqPollSec = 30, alpPollSec = 15 } = {}) {
+    Object.assign(this, { tdKey, finnhubKey, alpacaKey, alpacaSecret, ibkr, fetch, WS: WebSocket, log, tdPollSec, stooqPollSec, alpPollSec });
+    this.mode = 'delayed'; this.ib = { reachable: false, authenticated: false }; this.wantMode = mode;
     this.subs = new Map(); // id -> {listeners:Set, stop:fn, quote}
     this.markets = new Map(); // SIM / REPLAY markets
     this.fxRates = { ...FX_FALLBACK }; this.fxSource = 'fallback';
@@ -25,11 +30,14 @@ export class FeedHub {
   // ------------------------------------------------------------------ symbols
   resolve(input) {
     let s = String(input || '').trim().toUpperCase(); if (!s) throw new FeedError('symbol required');
-    const m = s.match(/^(BINANCE|BN|STOOQ|TD|FH|SIM|REPLAY):(.+)$/);
+    const m = s.match(/^(BINANCE|BN|STOOQ|TD|FH|SIM|REPLAY|MEME|ALP|IB):(.+)$/);
     if (m) { const src = m[1] === 'BN' ? 'BINANCE' : m[1]; return { id: src + ':' + m[2], src, sym: m[2] }; }
     if (SIM_PRESETS['SIM:' + s]) return { id: 'SIM:' + s, src: 'SIM', sym: s };
     if (!s.includes('.') && s.length > 5 && QUOTES.some((q) => s.endsWith(q))) return { id: 'BINANCE:' + s, src: 'BINANCE', sym: s };
-    if (s.includes('.')) return { id: 'STOOQ:' + s, src: 'STOOQ', sym: s };
+    const ib = this.ib.authenticated;
+    if (s.includes('.')) return ib ? { id: 'IB:' + s, src: 'IB', sym: s } : { id: 'STOOQ:' + s, src: 'STOOQ', sym: s };
+    if (ib) return { id: 'IB:' + s, src: 'IB', sym: s };
+    if (this.mode === 'delayed' && this.alpacaKey) return { id: 'ALP:' + s, src: 'ALP', sym: s };
     if (this.finnhubKey) return { id: 'FH:' + s, src: 'FH', sym: s };
     if (this.tdKey) return { id: 'TD:' + s, src: 'TD', sym: s };
     return { id: 'STOOQ:' + s + '.US', src: 'STOOQ', sym: s + '.US' };
@@ -37,8 +45,35 @@ export class FeedHub {
   ccyOf(r) {
     if (r.src === 'BINANCE') { const q = QUOTES.find((x) => r.sym.endsWith(x)); return /USD/.test(q) ? 'USD' : q; }
     if (r.src === 'STOOQ') return STOOQ_CCY[r.sym.split('.').pop().toLowerCase()] || 'USD';
-    if (r.src === 'SIM' || r.src === 'REPLAY') return this.markets.get(r.id)?.ccy || 'EUR';
+    if (r.src === 'IB') { const ex = r.sym.includes('@') ? r.sym.split('@')[1] : r.sym.includes('.') ? IB_EXCHANGES[r.sym.split('.').pop()] : null; return IB_CCY[ex] || 'USD'; }
+    if (r.src === 'ALP') return 'USD';
+    if (r.src === 'SIM' || r.src === 'REPLAY' || r.src === 'MEME') return this.markets.get(r.id)?.ccy || 'EUR';
     return r.ccy || 'USD';
+  }
+
+  /** How fresh a source's prices are: live | delayed | simulated | eod */
+  feedOf(r) {
+    return { BINANCE: 'live', FH: 'live', TD: 'live', STOOQ: 'delayed', ALP: 'delayed', SIM: 'simulated', MEME: 'simulated', REPLAY: 'simulated' }[r.src] || (r.src === 'IB' ? (this.subs.get(r.id)?.quote?.feed || (this.mode === 'live' ? 'live' : 'delayed')) : 'delayed');
+  }
+  // ------------------------------------------------------------------ data mode (live is locked until IBKR is connected)
+  liveLock() {
+    if (!this.ibkr) return 'Live stock data needs Interactive Brokers: set IBKR_GATEWAY and log in to the Client Portal Gateway.';
+    if (!this.ib.reachable) return 'IBKR gateway not reachable at ' + this.ibkr.base.replace('/v1/api', '') + '.';
+    if (!this.ib.authenticated) return 'IBKR gateway reachable but not logged in — open it in your browser and log in.';
+    return null;
+  }
+  setMode(m) {
+    if (m !== 'live' && m !== 'delayed') throw new FeedError('mode must be delayed or live');
+    if (m === 'live') { const why = this.liveLock(); if (why) throw new FeedError('Live mode is locked: ' + why, 423); }
+    this.mode = m; this.log('data mode:', m); return this.modeInfo();
+  }
+  modeInfo() { const why = this.liveLock(); return { mode: this.mode, live: { locked: !!why, reason: why }, ibkr: this.ib, crypto: 'Binance is real-time in both modes (free)' }; }
+  async checkIbkr() {
+    if (!this.ibkr) return;
+    this.ib = await this.ibkr.status();
+    if (this.ib.authenticated) this.ibkr.tickle();
+    if (this.wantMode === 'live' && this.mode !== 'live' && !this.liveLock()) this.setMode('live');
+    if (this.mode === 'live' && this.liveLock()) { this.mode = 'delayed'; this.log('IBKR lost — back to delayed mode'); }
   }
 
   // ------------------------------------------------------------------ history
@@ -46,12 +81,14 @@ export class FeedHub {
     const r = this.resolve(input), sec = IV_SEC[iv]; if (!sec) throw new FeedError('unknown interval ' + iv + ' (use ' + Object.keys(IV_SEC).join(', ') + ')');
     limit = Math.max(1, Math.min(5000, +limit || 1000));
     let bars;
-    if (r.src === 'SIM' || r.src === 'REPLAY') { const mk = this.market(r.id); bars = mk.bars(sec, limit + (before ? 100000 : 0)); }
+    if (r.src === 'SIM' || r.src === 'REPLAY' || r.src === 'MEME') { const mk = this.market(r.id); bars = mk.bars(sec, limit + (before ? 100000 : 0)); }
     else if (r.src === 'BINANCE') bars = await this._binanceBars(r.sym, iv, limit, before);
     else if (r.src === 'STOOQ' || r.src === 'FH') bars = await this._stooqBars(r.src === 'FH' ? r.sym + '.US' : r.sym, sec);
     else if (r.src === 'TD') bars = await this._tdBars(r.sym, iv, limit, before);
+    else if (r.src === 'ALP') bars = await this._alpBars(r.sym, iv, limit);
+    else if (r.src === 'IB') { if (!this.ibkr) throw new FeedError('IB: symbols need the IBKR gateway (IBKR_GATEWAY)'); bars = await this.ibkr.history(await this.ibkr.conid(r.sym), iv); }
     if (before) bars = bars.filter((b) => b.time < before);
-    return { id: r.id, ccy: this.ccyOf(r), bars: bars.slice(-limit) };
+    return { id: r.id, ccy: this.ccyOf(r), feed: this.feedOf(r), bars: bars.slice(-limit) };
   }
   async _json(url, opts) {
     let res; try { res = await this.fetch(url, opts); } catch (e) { throw new FeedError('network error reaching ' + new URL(url).host + ': ' + e.message, 502); }
@@ -83,6 +120,25 @@ export class FeedHub {
     const rows = csv.trim().split(/\r?\n/); if (rows.length < 2 || !/^Date/i.test(rows[0])) throw new FeedError('Stooq has no data for ' + sym, 404);
     return rows.slice(1).map((r) => { const [d, o, h, l, c, v] = r.split(','); return { time: Date.parse(d + 'T00:00:00Z') / 1000, open: +o, high: +h, low: +l, close: +c, volume: +(v || 0) }; }).filter((b) => b.close > 0);
   }
+  _alpHeaders() { return { headers: { 'APCA-API-KEY-ID': this.alpacaKey, 'APCA-API-SECRET-KEY': this.alpacaSecret } }; }
+  async _alpBars(sym, iv, limit) {
+    if (!ALP_TF[iv]) throw new FeedError('Alpaca has no ' + iv + ' bars');
+    // free plan: full-market (SIP) history is allowed up to 15 minutes ago
+    const end = new Date(Date.now() - 16 * 60e3).toISOString(), span = { '1Min': 7, '5Min': 30, '15Min': 60, '30Min': 120, '1Hour': 240, '2Hour': 365, '4Hour': 730, '1Day': 3650, '1Week': 7300, '1Month': 7300 }[ALP_TF[iv]];
+    const start = new Date(Date.now() - span * 86400e3).toISOString(); let out = [], token = '';
+    for (let page = 0; page < 10 && out.length < limit * 2; page++) {
+      const d = await this._json(`https://data.alpaca.markets/v2/stocks/${encodeURIComponent(sym)}/bars?timeframe=${ALP_TF[iv]}&start=${start}&end=${end}&limit=10000&feed=sip&adjustment=split${token ? '&page_token=' + token : ''}`, this._alpHeaders());
+      if (d.message) throw new FeedError('Alpaca: ' + d.message, 502);
+      out = out.concat((d.bars || []).map((b) => ({ time: Date.parse(b.t) / 1000, open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v })));
+      if (!d.next_page_token) break; token = d.next_page_token;
+    }
+    return out.slice(-limit);
+  }
+  async _alpQuote(r) {
+    const [q, t] = await Promise.all([this._json(`https://data.alpaca.markets/v2/stocks/${encodeURIComponent(r.sym)}/quotes/latest?feed=delayed_sip`, this._alpHeaders()), this._json(`https://data.alpaca.markets/v2/stocks/${encodeURIComponent(r.sym)}/trades/latest?feed=delayed_sip`, this._alpHeaders())]);
+    const bid = q.quote?.bp, ask = q.quote?.ap, last = t.trade?.p ?? (bid + ask) / 2; if (!(last > 0)) return null;
+    return { symbol: r.id, time: Date.parse(t.trade?.t || q.quote?.t) / 1000, last, bid: bid > 0 ? bid : last, ask: ask > 0 ? ask : last, ccy: 'USD', size: 0, delayed: true, feed: 'delayed' };
+  }
   async _tdBars(sym, iv, limit, before) {
     if (!this.tdKey) throw new FeedError('set TWELVEDATA_KEY to use TD: symbols');
     const map = { '1m': '1min', '5m': '5min', '15m': '15min', '30m': '30min', '1h': '1h', '2h': '2h', '4h': '4h', '1d': '1day', '1w': '1week', '1M': '1month' };
@@ -96,7 +152,15 @@ export class FeedHub {
   }
 
   // ------------------------------------------------------------------ simulated & replay markets
+  memes() {
+    if (!this.launchpad) {
+      this.launchpad = new Launchpad({ onSpawn: (c) => c.onTick((t) => this._emit(c.symbol, { ...t, symbol: c.symbol })) });
+      this._ensureTimer();
+    }
+    return this.launchpad;
+  }
   market(id) {
+    if (id.startsWith('MEME:')) { const c = this.memes().get(id); if (!c) throw new FeedError('unknown or delisted meme coin ' + id + ' (see GET /api/memes)', 404); return c; }
     let mk = this.markets.get(id);
     if (!mk && id.startsWith('SIM:')) {
       mk = new SimMarket(id, SIM_PRESETS[id] ? {} : { name: 'Custom simulation', price: 100, vol: 0.6, tps: 10 });
@@ -108,9 +172,10 @@ export class FeedHub {
   _adopt(id, mk) {
     this.markets.set(id, mk);
     mk.onTick((t) => this._emit(id, { ...t, symbol: id }));
-    if (!this.timer) { this.lastStep = performance.now(); this.timer = setInterval(() => this._step(), 50); this.timer.unref?.(); }
+    this._ensureTimer();
   }
-  _step() { const now = performance.now(), dt = Math.min(1, (now - this.lastStep) / 1000); this.lastStep = now; for (const mk of this.markets.values()) mk.step(dt); }
+  _ensureTimer() { if (!this.timer) { this.lastStep = performance.now(); this.timer = setInterval(() => this._step(), 50); this.timer.unref?.(); } }
+  _step() { const now = performance.now(), dt = Math.min(1, (now - this.lastStep) / 1000); this.lastStep = now; for (const mk of this.markets.values()) mk.step(dt); this.launchpad?.step(dt); }
   async startReplay(input, iv = '1m', { bars = 2000, speed = 10, start = 200 } = {}) {
     const r = this.resolve(input); if (r.src === 'REPLAY') throw new FeedError('cannot replay a replay');
     const h = await this.bars(r.id, iv, { limit: bars });
@@ -121,7 +186,7 @@ export class FeedHub {
     this._adopt(id, mk);
     return { id, ...mk.info(), bars: h.bars.length };
   }
-  control(input, opts) { const r = this.resolve(input); return this.market(r.id).set(opts); }
+  control(input, opts) { const r = this.resolve(input); if (r.src === 'MEME' && opts.launchpadSpeed != null) this.launchpadSpeed = +opts.launchpadSpeed; return this.market(r.id).set(opts); }
   listMarkets() { return [...this.markets.values()].map((m) => m.info()); }
 
   // ------------------------------------------------------------------ live subscriptions
@@ -133,7 +198,11 @@ export class FeedHub {
   }
   /** Keep a symbol streaming (used for symbols with open positions/orders). */
   keep(input) { return this.subscribe(input, () => {}); }
-  quote(input) { const r = this.resolve(input); return this.subs.get(r.id)?.quote || (this.markets.get(r.id)?.quote ? { ...this.markets.get(r.id).quote, symbol: r.id } : null); }
+  quote(input) {
+    const r = this.resolve(input); const live = this.subs.get(r.id)?.quote; if (live) return live;
+    const mk = r.src === 'MEME' ? this.launchpad?.get(r.id) : this.markets.get(r.id);
+    return mk ? { ...mk.quote, symbol: r.id } : null;
+  }
   async waitQuote(input, ms = 6000) {
     const r = this.resolve(input); this.keep(r.id);
     const q = this.quote(r.id); if (q) return q;
@@ -141,10 +210,12 @@ export class FeedHub {
   }
   _emit(id, tick) { const s = this.subs.get(id); if (s) { s.quote = tick; for (const fn of s.listeners) { try { fn(tick); } catch (e) { this.log('listener error', e.message); } } } this.onTick?.(tick); }
   _start(r) {
-    if (r.src === 'SIM' || r.src === 'REPLAY') { this.market(r.id); return () => {}; }
+    if (r.src === 'SIM' || r.src === 'REPLAY' || r.src === 'MEME') { const mk = this.market(r.id); mk.pinned = true; return () => {}; }
     if (r.src === 'BINANCE') return this._binanceStream(r);
     if (r.src === 'FH') return this._finnhubStream(r);
     if (r.src === 'TD') return this._poll(r, () => this._tdQuote(r), this.tdPollSec);
+    if (r.src === 'ALP') return this._poll(r, () => this._alpQuote(r), this.alpPollSec);
+    if (r.src === 'IB') return this._ibStream(r);
     return this._poll(r, () => this._stooqQuote(r), this.stooqPollSec);
   }
   _binanceStream(r) {
@@ -188,12 +259,29 @@ export class FeedHub {
     const run = () => fn().then((t) => t && this._emit(r.id, t)).catch((e) => this.log('poll', r.id, e.message));
     run(); const t = setInterval(run, sec * 1000); t.unref?.(); return () => clearInterval(t);
   }
+  // IBKR snapshots for all subscribed IB: symbols, batched, once per second
+  _ibStream(r) {
+    if (!this.ibkr) { this.log('IB: symbol without IBKR gateway', r.id); return () => {}; }
+    this._ibSet ||= new Map(); this._ibSet.set(r.id, r);
+    if (!this._ibTimer) {
+      this._ibTimer = setInterval(async () => {
+        if (!this.ib.authenticated || !this._ibSet.size) return;
+        try {
+          const ids = [...this._ibSet.values()]; const conids = await Promise.all(ids.map((x) => this.ibkr.conid(x.sym).catch(() => null)));
+          const snaps = await this.ibkr.snapshot(conids.filter(Boolean)); const by = new Map(snaps.map((x) => [x.conid, x]));
+          ids.forEach((x, i) => { const q = by.get(conids[i]); if (!q || !(q.last > 0 || q.bid > 0)) return; const last = q.last ?? (q.bid + q.ask) / 2;
+            this._emit(x.id, { symbol: x.id, time: Date.now() / 1000, last, bid: q.bid ?? last, ask: q.ask ?? last, ccy: this.ccyOf(x), size: q.size, feed: q.feed || 'delayed', delayed: q.feed !== 'live' }); });
+        } catch (e) { this.log('ibkr snapshot', e.message); }
+      }, 1000); this._ibTimer.unref?.();
+    }
+    return () => this._ibSet.delete(r.id);
+  }
   async _stooqQuote(r) {
     const csv = await this._text(`https://stooq.com/q/l/?s=${encodeURIComponent(r.sym.toLowerCase())}&f=sd2t2ohlcv&h&e=csv`);
     const [, row] = csv.trim().split(/\r?\n/); if (!row) return null;
     const [, d, t, , , , c] = row.split(','); if (!(+c > 0)) return null;
     const p = +c, half = p * 0.0005; // Stooq gives no bid/ask: assume a 10 bps spread
-    return { symbol: r.id, time: Date.parse(`${d}T${t || '00:00:00'}Z`) / 1000 || Date.now() / 1000, last: p, bid: p - half, ask: p + half, ccy: this.ccyOf(r), size: 0, delayed: true };
+    return { symbol: r.id, time: Date.parse(`${d}T${t || '00:00:00'}Z`) / 1000 || Date.now() / 1000, last: p, bid: p - half, ask: p + half, ccy: this.ccyOf(r), size: 0, delayed: true, feed: 'delayed' };
   }
   async _tdQuote(r) {
     const [symbol] = r.sym.split(':');
@@ -207,6 +295,7 @@ export class FeedHub {
     const Q = String(q || '').toUpperCase().replace(/[\/\- ]/g, ''); if (!Q) return [];
     const out = [];
     for (const [id, p] of Object.entries(SIM_PRESETS)) if (id.includes(Q) || p.name.toUpperCase().includes(Q)) out.push({ id, name: p.name, type: 'Simulated' });
+    for (const c of this.memes().list()) if (c.symbol.includes(Q) || 'MEME'.includes(Q)) out.push({ id: c.symbol, name: `${c.name} · ${c.status} · liq ${c.liquidityEUR} €`, type: 'Meme coin (simulated)' });
     try {
       if (!this._bnList) this._bnList = (await this._json(BN_REST + 'ticker/price')).map((x) => x.symbol);
       const rank = (s) => (s.startsWith(Q) ? 0 : 100) + (['USDT', 'USDC', 'EUR'].some((x) => s === Q + x) ? 0 : 50) + s.length / 100;
@@ -239,7 +328,7 @@ export class FeedHub {
     if (!a || !b) return 1; return b / a;
   };
 
-  close() { for (const s of this.subs.values()) s.stop?.(); this.subs.clear(); clearInterval(this.timer); this.timer = null; try { this.fh?.ws?.close(); } catch (e) {} }
+  close() { for (const s of this.subs.values()) s.stop?.(); this.subs.clear(); clearInterval(this.timer); this.timer = null; clearInterval(this._ibTimer); clearInterval(this._ibCheck); try { this.fh?.ws?.close(); } catch (e) {} }
 }
 
 export { resample };
