@@ -1,7 +1,7 @@
 // NotEnoughCharts — app shell. Incremental chart updates, worker-computed studies,
 // stale-while-revalidate data, drawings, persistent layout.
 import { INDICATORS, BY_ID, defaults, run } from './indicators.js';
-import { PROVIDERS, INTERVALS, ivSec, loadSeries, saveSeries, NetworkBlocked, lastFromCache, SERVER, api } from './data.js';
+import { PROVIDERS, INTERVALS, ivSec, loadSeries, saveSeries, NetworkBlocked, lastFromCache, SERVER, api, dexClient, binanceMemes, usdToEur, usdEurSync } from './data.js';
 import { BarBuilder, bucket } from './bars.js';
 import { createTrade } from './trade.js';
 import { Drawings, TOOLS } from './drawings.js';
@@ -439,7 +439,7 @@ async function load(src = L.src, sym = L.sym, iv = L.iv) {
     });
     if (token !== S.loadToken) return;
     if (!gotAny) throw new Error('No data returned.');
-    startLive();
+    startLive(); S.dexInfo = null; refreshDexInfo();
   } catch (e) {
     if (token !== S.loadToken) return;
     if (e instanceof NetworkBlocked) {
@@ -500,7 +500,7 @@ function onLiveBar(b) {
 
 async function onRangeChange(r) {
   if (!r || r.from > 15 || S.loadingMore || S.noMore || !S.bars.length) return;
-  const P = PROVIDERS[L.src]; if (!['bn', 'td', 'nec'].includes(L.src) || /^(SIM|REPLAY):/.test(L.sym)) return;
+  const P = PROVIDERS[L.src]; if (!['bn', 'td', 'nec', 'dx'].includes(L.src) || /^(SIM|REPLAY):/.test(L.sym)) return;
   S.loadingMore = true; const token = S.loadToken;
   try {
     const res = await P.load(L.sym, L.iv, { key: store.get('tdkey', ''), before: S.bars[0].time });
@@ -514,14 +514,16 @@ async function onRangeChange(r) {
 }
 
 // ------------------------------------------------------------------ header, legend
-const srcTag = (src, sym = '') => src === 'nec' ? ({ BINANCE: 'Binance', STOOQ: 'Stooq (delayed)', TD: 'Twelve Data', FH: 'Finnhub', SIM: 'Simulated', REPLAY: 'Replay' }[sym.split(':')[0]] || 'Server') : ({ bn: 'Binance', td: 'Twelve Data', demo: 'Demo', csv: 'CSV', sim: 'Simulated' }[src] || src);
+const srcTag = (src, sym = '') => src === 'nec' ? ({ BINANCE: 'Binance', STOOQ: 'Stooq (delayed)', TD: 'Twelve Data', FH: 'Finnhub', SIM: 'Simulated', REPLAY: 'Replay', DEX: 'DEX · ' + (sym.split(':')[1] || '') }[sym.split(':')[0]] || 'Server') : ({ bn: 'Binance', td: 'Twelve Data', demo: 'Demo', csv: 'CSV', sim: 'Simulated', dx: 'DEX · ' + (sym.split(':')[1] || '') }[src] || src);
+/** what to show for a symbol: DEX pool addresses are unreadable, use the pool name */
+const dispSym = () => /^DEX:/.test(L.sym) ? (S.meta.name && S.meta.name !== L.sym ? S.meta.name : L.sym.split(':')[2].slice(0, 8) + '…') : L.sym;
 function renderHeader() {
   const b = S.bars, n = b.length; if (!n) return;
   const last = b[n - 1], prev = b[n - 2] || last, ch = last.close - prev.close, pct = (ch / prev.close) * 100;
-  $('#symBtn').innerHTML = `<b>${esc(L.sym)}</b>`;
-  const feed = S.meta.feed || ({ bn: 'live', td: 'live', sim: 'simulated', demo: 'eod', csv: 'eod' }[L.src]) || '';
+  $('#symBtn').innerHTML = `<b>${esc(dispSym())}</b>`;
+  const feed = S.meta.feed || ({ bn: 'live', dx: 'live', td: 'live', sim: 'simulated', demo: 'eod', csv: 'eod' }[L.src]) || '';
   $('#lastPx').innerHTML = (feed ? `<span class="feed feed-${feed}" title="${{ live: 'Real-time prices', delayed: 'Prices delayed ~15 minutes (free data)', simulated: 'Simulated market', eod: 'End-of-day / static data' }[feed] || ''}">${{ live: 'LIVE', delayed: 'DELAYED', simulated: 'SIM', eod: 'EOD' }[feed] || feed}</span> ` : '') + `<span>${fmt(last.close)}</span> <span class="${ch >= 0 ? 'up' : 'down'}">${ch >= 0 ? '+' : ''}${fmt(ch)} (${ch >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
-  document.title = `${L.sym} ${fmt(last.close)} · NotEnoughCharts`;
+  document.title = `${dispSym()} ${fmt(last.close)} · NotEnoughCharts`;
 }
 
 function renderLegend() {
@@ -529,9 +531,10 @@ function renderLegend() {
   const overlays = L.studies.filter((s) => BY_ID[s.id].overlay);
   const collapsed = store.get('lgCollapsed', window.innerWidth < 700 && overlays.length > 2);
   const main = h('div', { class: 'lg lg-main' + (collapsed ? ' collapsed' : ''), 'data-pane': 0 },
-    h('div', { class: 'lg-title' }, overlays.length ? h('button', { class: 'lg-fold', title: 'Show/hide indicator legend', onclick: (e) => { const c = !main.classList.contains('collapsed'); main.classList.toggle('collapsed', c); store.set('lgCollapsed', c); e.currentTarget.textContent = c ? `▸ ${overlays.length}` : '▾'; } }, collapsed ? `▸ ${overlays.length}` : '▾') : null, h('b', {}, L.sym), ' · ', INTERVALS.find((i) => i.id === L.iv)?.label || L.iv, ' · ', srcTag(L.src, L.sym), S.meta.currency ? ' · ' + S.meta.currency : '', h('span', { class: 'lg-ohlc', id: 'lgOhlc' })));
+    h('div', { class: 'lg-title' }, overlays.length ? h('button', { class: 'lg-fold', title: 'Show/hide indicator legend', onclick: (e) => { const c = !main.classList.contains('collapsed'); main.classList.toggle('collapsed', c); store.set('lgCollapsed', c); e.currentTarget.textContent = c ? `▸ ${overlays.length}` : '▾'; } }, collapsed ? `▸ ${overlays.length}` : '▾') : null, h('b', {}, dispSym()), ' · ', INTERVALS.find((i) => i.id === L.iv)?.label || L.iv, ' · ', srcTag(L.src, L.sym), S.meta.currency ? ' · ' + S.meta.currency : '', h('span', { class: 'lg-ohlc', id: 'lgOhlc' })));
   box.append(main);
   if (/^MEME:/.test(L.sym)) { const m = S.memeInfo; main.append(h('div', { class: 'lg-meme small' + (m?.status === 'dead' ? ' down' : ''), id: 'lgMeme' }, memeLine(m))); }
+  if (/^DEX:/.test(L.sym)) { const d = S.dexInfo; main.append(h('div', { class: 'lg-meme small' + (d?.security?.canSell === false ? ' down' : ''), id: 'lgDex', title: d?.security?.flags?.join('\n') || '' }, dexLine(d))); }
   for (const st of overlays) main.append(legendRow(st));
   for (const st of paneStudies()) box.append(h('div', { class: 'lg lg-pane', 'data-uid': st.uid }, legendRow(st)));
   positionLegends();
@@ -654,11 +657,27 @@ function renderToolbar() {
   }
   if (!allowed.length) ivs.append(h('span', { class: 'muted small' }, 'CSV'));
   $('#typeSel').value = L.type;
-  $('#symBtn').innerHTML = `<b>${esc(L.sym)}</b>`;
+  $('#symBtn').innerHTML = `<b>${esc(dispSym())}</b>`;
   renderWatch();
 }
 
 const memeLine = (m) => !m ? 'meme coin' : `${m.status === 'dead' ? '🪦 RUGGED · ' : m.status === 'moon' ? '🚀 ' : ''}liq ${fmt(m.liquidityEUR, 0)} € · mcap ${fmt(m.mcapEUR, 0)} € · ${m.lpLocked ? '🔒' : '🔓'} LP · dev ${m.devWalletPct}% · tax ${m.buyTaxPct}/${m.sellTaxPct}% · ${m.holders} holders · ${m.ageMin} min old`;
+// real DEX pools: venue, costs and red flags, refreshed every 30 s
+const eurK = (usd, r) => { const v = usd * (r || 0.92); return v >= 1e6 ? fmt(v / 1e6, 1) + 'M €' : v >= 1e3 ? fmt(v / 1e3, 0) + 'k €' : fmt(v, 0) + ' €'; };
+const dexLine = (d) => {
+  if (!d) return /^REPLAY:/.test(L.sym) ? 'replay' : 'loading pool info…';
+  const s = d.security, r = d.usdToEur, flags = s ? (s.canSell === false ? '☠ HONEYPOT — cannot sell' : s.flags.length ? '⚠ ' + s.flags.join(' · ') : '✓ no red flags (GoPlus)') : 'security: no data';
+  return `${d.dex} · fee ${d.fee.swapBps / 100}%${/assumed|approx/.test(d.fee.source) ? '*' : ''} · gas ≈${fmt(d.fee.networkUsd * (r || 0.92), 2)} € · liq ${eurK(d.liquidityUsd || 0, r)} · mcap ${eurK(d.mcap || 0, r)} · 100 € round trip ≈ ${d.roundTrip100.pct}% · ${flags}`;
+};
+async function refreshDexInfo() {
+  if (!/^DEX:/.test(L.sym)) { if (!/^REPLAY:/.test(L.sym)) S.dexInfo = null; return; }
+  const sym = L.sym;
+  try { const d = SERVER ? await api('GET', '/api/dex/info?symbol=' + encodeURIComponent(sym)) : { ...(await dexClient.info(sym)), usdToEur: await usdToEur() }; if (sym !== L.sym) return; S.dexInfo = d;
+    if (S.meta.name === L.sym || !S.meta.name) { S.meta.name = d.name; renderToolbar(); }
+    const el = document.getElementById('lgDex'); if (el) { el.textContent = dexLine(d); el.title = d.security?.flags?.join('\n') || ''; el.classList.toggle('down', d.security?.canSell === false); } else renderLegend();
+  } catch (e) { const el = document.getElementById('lgDex'); if (el) el.textContent = 'pool info unavailable: ' + e.message; }
+}
+setInterval(refreshDexInfo, 30000);
 setInterval(async () => { // keep the meme stats line fresh
   if (!/^MEME:/.test(L.sym)) return;
   try { S.memeInfo = SERVER ? await api('GET', '/api/memes/' + encodeURIComponent(L.sym)) : PROVIDERS.sim.market(L.sym).info(); const el = document.getElementById('lgMeme'); if (el) { el.textContent = memeLine(S.memeInfo); el.classList.toggle('down', S.memeInfo.status === 'dead'); } } catch (e) {}
@@ -745,7 +764,7 @@ function openSymbolSearch() {
   const q = h('input', { type: 'search', placeholder: 'Search symbol (e.g. BTC, AAPL, SAP)', class: 'search', oninput: () => { clearTimeout(t); t = setTimeout(go, 220); } });
   let t, seq = 0;
   const row = (r) => h('button', { class: 'sym-item', onclick: () => { close(); load(r.src, r.sym, PROVIDERS[r.src].intervals.includes(L.iv) ? L.iv : '1d'); } },
-    h('b', {}, r.sym), h('span', { class: 'muted small ell' }, r.name || ''), h('span', { class: 'tag' }, (r.ex || srcTag(r.src)) + (r.type ? ' · ' + r.type : '')));
+    h('b', {}, /^DEX:/.test(r.sym) ? (r.name || '').split(' · ')[0] : r.sym), h('span', { class: 'muted small ell' }, /^DEX:/.test(r.sym) ? (r.name || '').split(' · ').slice(1).join(' · ') + ' · ' + r.sym.split(':')[2].slice(0, 6) + '…' : r.name || ''), h('span', { class: 'tag' }, (r.ex || srcTag(r.src)) + (r.type ? ' · ' + r.type : '')));
   const go = async () => {
     const s = q.value.trim(); const my = ++seq; results.innerHTML = '';
     if (!s) { results.append(h('div', { class: 'cat' }, 'Watchlist'), ...L.watch.map((w) => row({ ...w, name: '', ex: srcTag(w.src, w.sym) }))); return; }
@@ -757,16 +776,17 @@ function openSymbolSearch() {
       if (!rs.length) results.append(h('div', { class: 'muted pad' }, 'No results. Type an exact symbol and press Enter (e.g. VOW3.DE, 4751.JP, BTCUSDT, SIM:FAST).'));
       return;
     }
-    const [cr, st, sm] = await Promise.all([PROVIDERS.bn.search(s).catch(() => []), PROVIDERS.td.search(s, key).catch(() => []), PROVIDERS.sim.search(s)]);
+    const [cr, st, sm, dx] = await Promise.all([PROVIDERS.bn.search(s).catch(() => []), PROVIDERS.td.search(s, key).catch(() => []), PROVIDERS.sim.search(s), s.length >= 2 ? PROVIDERS.dx.search(s) : []]);
     if (my !== seq) return; results.innerHTML = '';
     if (sm.length) results.append(h('div', { class: 'cat' }, 'Simulated markets (work offline, high speed)'), ...sm.map(row));
+    if (dx.length) results.append(h('div', { class: 'cat' }, 'Meme coins · DEX pools (real, on-chain, deepest first)'), ...dx.map(row));
     const stocks = st.length ? [h('div', { class: 'cat' }, 'Stocks, ETFs, FX · Twelve Data' + (key ? '' : ' (needs a free key to load charts)')), ...st.map(row)] : [];
     const crypto = cr.length ? [h('div', { class: 'cat' }, 'Crypto · Binance'), ...cr.map(row)] : [];
     const cryptoFirst = cr.length && cr[0].sym.startsWith(s.toUpperCase()) && (!st.length || st[0].type !== 'Common Stock' || cr[0].sym === s.toUpperCase() + 'USDT');
     results.append(...(cryptoFirst ? [...crypto, ...stocks] : [...stocks, ...crypto]));
-    if (!st.length && !cr.length && !sm.length) results.append(h('div', { class: 'muted pad' }, S.blocked ? 'Search needs network access. It is blocked inside claude.ai.' : 'No results. You can also type the exact symbol and press Enter.'));
+    if (!st.length && !cr.length && !sm.length && !dx.length) results.append(h('div', { class: 'muted pad' }, S.blocked ? 'Search needs network access. It is blocked inside claude.ai.' : 'No results. You can also type the exact symbol and press Enter.'));
   };
-  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const s = q.value.trim().toUpperCase(); if (!s) return; close(); if (SERVER) return load('nec', s, L.iv); if (/^SIM:/.test(s)) return load('sim', s, L.iv); const crypto = /(USDT|USDC|BTC|ETH|EUR)$/.test(s) && s.length > 5; load(crypto ? 'bn' : 'td', s, L.iv); } });
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const raw = q.value.trim(), s = raw.toUpperCase(); if (!s) return; close(); if (/^DEX:/i.test(raw)) return load(SERVER ? 'nec' : 'dx', raw, L.iv); if (SERVER) return load('nec', s, L.iv); if (/^SIM:/.test(s)) return load('sim', s, L.iv); const crypto = /(USDT|USDC|BTC|ETH|EUR)$/.test(s) && s.length > 5; load(crypto ? 'bn' : 'td', s, L.iv); } });
   const csvFile = h('input', { type: 'file', accept: '.csv,.txt,text/csv', onchange: (e) => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => importCSV(f.name.replace(/\.(csv|txt)$/i, ''), r.result); r.readAsText(f); } });
   const paste = h('textarea', { placeholder: 'Date,Open,High,Low,Close,Volume\n2026-11-20,352.87,354.34,340.56,342.56,80464200' });
   const nameIn = h('input', { type: 'text', placeholder: 'Name' });
@@ -842,7 +862,7 @@ function renderWatch() {
   L.watch.forEach((w, i) => {
     const active = w.src === L.src && w.sym === L.sym;
     const row = h('div', { class: 'w-row' + (active ? ' on' : ''), onclick: (e) => { if (e.target.closest('.w-x')) return; load(w.src, w.sym, PROVIDERS[w.src].intervals.includes(L.iv) ? L.iv : '1d'); if (window.innerWidth < 900) toggleWatch(false); } },
-      h('div', {}, h('b', {}, w.sym.replace(/^(BINANCE|STOOQ|TD|FH):/, '')), h('div', { class: 'muted small' }, srcTag(w.src, w.sym))),
+      h('div', {}, h('b', {}, w.name || w.sym.replace(/^(BINANCE|STOOQ|TD|FH):/, '')), h('div', { class: 'muted small' }, srcTag(w.src, w.sym))),
       h('div', { class: 'w-px', 'data-w': i }), h('button', { class: 'w-x icon-btn', title: 'Remove', onclick: () => { L.watch.splice(i, 1); saveLayout(); renderWatch(); }, html: icon.x }));
     list.append(row);
   });
@@ -880,10 +900,13 @@ function buildUI() {
   $('#setBtn').onclick = openSettings;
   $('#snapBtn').onclick = snapshot;
   $('#watchBtn').onclick = () => toggleWatch();
-  trade = createTrade({ h, icon, fmt: (x, d) => fmt(x, d), toast, modal, esc, store, server: SERVER, api, nec: PROVIDERS.nec, getL: () => L, getS: () => S, memes: async () => SERVER ? (await api('GET', '/api/memes')).coins : PROVIDERS.sim.memes().list(), onLocalFill: (f) => { if (f.symbol.startsWith('MEME:')) try { PROVIDERS.sim.market(f.symbol).onTrade(f.side, f.qty * f.price); } catch (e) {} }, getMain: () => mainSeries, load: (src, sym) => load(src, sym, PROVIDERS[src].intervals.includes(L.iv) ? L.iv : '1m'), lastQuote: () => S.lastQuote || (S.bars.length ? (() => { const b = S.bars[S.bars.length - 1]; return { symbol: L.sym, last: b.close, bid: b.close, ask: b.close, time: b.time, ccy: S.meta.currency || 'USD' }; })() : null) });
+  usdToEur(); // warm the EUR rate for local paper fills
+  trade = createTrade({ fx: (c, b) => c === b ? 1 : /^(USD|USDT|USDC|FDUSD)$/.test(c) && b === 'EUR' ? usdEurSync() : 1, h, icon, fmt: (x, d) => fmt(x, d), toast, modal, esc, store, server: SERVER, api, nec: PROVIDERS.nec, getL: () => L, getS: () => S, memes: async () => SERVER ? (await api('GET', '/api/memes')).coins : PROVIDERS.sim.memes().list(),
+    realMemes: async (kind, network) => kind === 'binance' ? (SERVER ? (await api('GET', '/api/memes/binance')).coins : await binanceMemes())
+      : SERVER ? (await api('GET', `/api/dex/${kind}?network=${network}`)).pools : await (async () => { const r = await usdToEur(); return (await (kind === 'new' ? dexClient.newPools(network) : dexClient.trending(network))).map((p) => ({ ...p, liquidityEUR: p.liquidityUsd == null ? null : Math.round(p.liquidityUsd * r), mcapEUR: p.mcap == null ? null : Math.round(p.mcap * r) })); })(), onLocalFill: (f) => { if (f.symbol.startsWith('MEME:')) try { PROVIDERS.sim.market(f.symbol).onTrade(f.side, f.qty * f.price); } catch (e) {} }, getMain: () => mainSeries, load: (src, sym) => load(src, sym, PROVIDERS[src].intervals.includes(L.iv) ? L.iv : '1m'), lastQuote: () => S.lastQuote || (S.bars.length ? (() => { const b = S.bars[S.bars.length - 1]; return { symbol: L.sym, last: b.close, bid: b.close, ask: b.close, time: b.time, ccy: S.meta.currency || 'USD' }; })() : null) });
   for (const b of $('#sideTabs').children) b.onclick = () => { trade.setTab(b.dataset.tab); if (!document.body.classList.contains('watch-open')) toggleWatch(true); };
   $('#tradeBtn').onclick = () => { trade.setTab('trade'); toggleWatch(true); };
-  $('#addWatch').onclick = () => { if (L.watch.some((w) => w.src === L.src && w.sym === L.sym) || L.src === 'csv') return toast('Already in the watchlist'); L.watch.push({ src: L.src, sym: L.sym }); saveLayout(); renderWatch(); toast(L.sym + ' added'); };
+  $('#addWatch').onclick = () => { if (L.watch.some((w) => w.src === L.src && w.sym === L.sym) || L.src === 'csv') return toast('Already in the watchlist'); L.watch.push({ src: L.src, sym: L.sym, ...(/^DEX:/.test(L.sym) ? { name: dispSym() } : {}) }); saveLayout(); renderWatch(); toast(dispSym() + ' added'); };
   const typeSel = $('#typeSel'); for (const [v, l] of CHART_TYPES) typeSel.append(h('option', { value: v }, l));
   typeSel.onchange = () => { L.type = typeSel.value; saveLayout(); rebuildMainSeries(); };
   const tb = $('#tools');
@@ -912,7 +935,7 @@ function boot() {
   layoutPanes(); renderToolbar(); renderLegend();
   trade.render(); trade.start();
   if (L.src === 'csv') { L.src = 'demo'; L.sym = 'AAPL'; L.iv = '1d'; }
-  if (SERVER) { const map = (w) => w.src === 'bn' ? { src: 'nec', sym: 'BINANCE:' + w.sym } : w.src === 'td' ? { src: 'nec', sym: 'TD:' + w.sym } : w.src === 'sim' ? { src: 'nec', sym: w.sym } : w; Object.assign(L, map(L)); L.watch = L.watch.map(map); }
+  if (SERVER) { const map = (w) => w.src === 'bn' ? { src: 'nec', sym: 'BINANCE:' + w.sym } : w.src === 'td' ? { src: 'nec', sym: 'TD:' + w.sym } : w.src === 'sim' || w.src === 'dx' ? { ...w, src: 'nec' } : w; Object.assign(L, map(L)); L.watch = L.watch.map(map); }
   load();
   // pane separator drags change pane heights; keep pane legends aligned
   $('#chart').addEventListener('pointerup', () => setTimeout(positionLegends, 30));

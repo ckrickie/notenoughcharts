@@ -5,6 +5,11 @@ import { parseCSV } from './csv.js';
 import DEMO from './demo-data.js';
 import { SimMarket, SIM_PRESETS } from './sim.js';
 import { Launchpad } from './memes.js';
+import { DexClient, parseDexId, quoteFromPair, NETWORKS as DEX_NETWORKS, BN_MEMES, binanceMemeRows } from './dex.js';
+
+/** shared in-page DEX client (GeckoTerminal + DexScreener + GoPlus all allow browser calls) */
+export const dexClient = new DexClient({});
+const dexErr = (e) => (/network error/.test(e.message) ? new NetworkBlocked('Could not reach the DEX data services.') : e);
 
 export const INTERVALS = [
   { id: '1s', label: '1s', sec: 1 }, { id: '5s', label: '5s', sec: 5 }, { id: '15s', label: '15s', sec: 15 },
@@ -98,6 +103,52 @@ const binance = {
   },
 };
 
+// ---- real on-chain meme coins (DEX pools), no server needed
+const dex = {
+  id: 'dx', label: 'DEX pools · on-chain', needsKey: false, live: true, ticks: true,
+  intervals: ['1s', '5s', '15s', '1m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w'],
+  async load(sym, iv, { before } = {}) {
+    const r = parseDexId(sym); if (!r) throw new Error('DEX symbols look like DEX:solana:<pool address>');
+    try {
+      // history starts at 1-minute candles (free tier); 1s–15s charts start from 1m history and build live bars
+      const [bars, p] = await Promise.all([dexClient.ohlcv(r.id, Math.max(60, ivSec(iv)), { limit: before ? 1000 : 2000, before }), dexClient.pair(r.network, r.address).catch(() => null)]);
+      return { bars, meta: { currency: 'USD', exchange: p ? `${p.dex} · ${DEX_NETWORKS[r.network]?.name || r.network}` : 'DEX', name: p?.name || r.address, feed: 'live' }, sym: r.id };
+    } catch (e) { throw dexErr(e); }
+  },
+  async search(q) {
+    const list = await dexClient.search(q, { limit: 12 }).catch(() => []);
+    return list.map((p) => ({ src: 'dx', sym: p.id, name: `${p.name} · liq $${Math.round(p.liquidityUsd || 0).toLocaleString('en-US')}`, ex: p.dex, type: DEX_NETWORKS[p.network]?.name || p.network }));
+  },
+  /** poll the pool every 3 s; quotes carry the swap fee, network fee, depth and security flags so paper fills are realistic */
+  stream(sym, iv, onBar, onTick) {
+    const r = parseDexId(sym); let stop = false, sec, vol = null, timer;
+    dexClient.pair(r.network, r.address).then((p) => dexClient.security(r.network, p.base.address)).then((s) => { sec = s; }).catch(() => {});
+    const poll = async () => {
+      try { const p = await dexClient.pair(r.network, r.address); if (stop || !p) return;
+        const v = p.vol.h24 || 0, dv = vol == null ? 0 : Math.max(0, v - vol); vol = v;
+        onTick(quoteFromPair(p, { security: sec, nativeUsd: dexClient.nativeUsd(r.network), size: dv / p.priceUsd })); } catch (e) {}
+      if (!stop) timer = setTimeout(poll, document.hidden ? 15000 : 3000);
+    };
+    poll();
+    return () => { stop = true; clearTimeout(timer); };
+  },
+  info: (sym) => dexClient.info(sym),
+};
+/** EUR per USD for the browser build (Binance EURUSDT; ECB is not reachable from pages) */
+let eurRate = { v: 1 / 1.08, t: 0 };
+export const usdEurSync = () => eurRate.v;
+export async function usdToEur() {
+  if (Date.now() - eurRate.t > 3600e3) try { const d = await getJSON(BN + 'ticker/price?symbol=EURUSDT'); if (+d.price > 0) eurRate = { v: 1 / +d.price, t: Date.now() }; } catch (e) { eurRate.t = Date.now(); }
+  return eurRate.v;
+}
+/** meme board rows from Binance (browser) */
+export async function binanceMemes() {
+  const enc = encodeURIComponent(JSON.stringify(BN_MEMES));
+  const [t, b] = await Promise.all([getJSON(BN + 'ticker/24hr?symbols=' + enc), getJSON(BN + 'ticker/bookTicker?symbols=' + enc)]);
+  if (!Array.isArray(t)) throw new Error('Binance: ' + (t.msg || 'error'));
+  return binanceMemeRows(t, b, await usdToEur());
+}
+
 const demo = {
   id: 'demo', label: 'Demo (offline)', needsKey: false, intervals: ['1d', '1w'],
   async load(sym, iv) {
@@ -156,7 +207,7 @@ const nec = {
   intervals: ['1s', '5s', '15s', '1m', '5m', '15m', '30m', '1h', '2h', '4h', '1d', '1w', '1M'],
   async load(sym, iv, { before } = {}) {
     const j = await api('GET', `/api/bars?symbol=${encodeURIComponent(sym)}&interval=${iv}&limit=${before ? 1000 : 3000}${before ? '&before=' + before : ''}`);
-    return { bars: j.bars, meta: { currency: j.ccy, exchange: j.symbol.split(':')[0], name: j.symbol, feed: j.feed }, sym: j.symbol };
+    return { bars: j.bars, meta: { currency: j.ccy, exchange: j.symbol.split(':')[0], name: j.name || j.symbol, feed: j.feed }, sym: j.symbol };
   },
   async search(q) { const j = await api('GET', '/api/search?q=' + encodeURIComponent(q)); return j.results.map((r) => ({ src: 'nec', sym: r.id, name: r.name, ex: r.id.split(':')[0], type: r.type })); },
   es: null, handlers: {},
@@ -172,7 +223,7 @@ const nec = {
   async info(sym) { if (sym.startsWith('MEME:')) return api('GET', '/api/memes/' + encodeURIComponent(sym)); const j = await api('GET', '/api/markets'); return j.markets.find((m) => m.symbol === sym); },
 };
 
-export const PROVIDERS = { td: twelve, bn: binance, demo, csv, sim, nec };
+export const PROVIDERS = { td: twelve, bn: binance, demo, csv, sim, nec, dx: dex };
 
 /** Aggregate bars into larger buckets (weekly resample anchored on Monday). */
 export function resample(bars, sec) {

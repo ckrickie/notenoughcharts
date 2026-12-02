@@ -81,11 +81,16 @@ test('agents trade: accounts, auth, market/limit/bracket orders on a high-speed 
 });
 
 test('binance live stream fills orders and USD→EUR conversion uses ECB rates', async () => {
-  const a = (await post('/api/accounts', { name: 'crypto-bot', cash: 100000, base: 'EUR', feeBps: 0, minFee: 0, slippageBps: 0 })).body;
+  const a = (await post('/api/accounts', { name: 'crypto-bot', cash: 100000, base: 'EUR', feeBps: 0, minFee: 0, slippageBps: 0, venueFees: false })).body;
   const o = (await post(`/api/accounts/${a.id}/orders`, { symbol: 'BTCUSDT', side: 'buy', qty: 1 }, a.token)).body;
   assert.equal(o.status, 'filled'); assert.equal(o.symbol, 'BINANCE:BTCUSDT');
   const s = (await get('/api/accounts/' + a.id)).body;
   assert.ok(Math.abs((100000 - s.cash) - o.avgFill / 1.10) < 1, 'cash debited in EUR at 1/1.10');
+  // default accounts pay Binance's real taker fee (0.10%, no minimum) instead of the generic account fee
+  const v = (await post('/api/accounts', { name: 'venue-bot', cash: 100000, slippageBps: 0 })).body;
+  await post(`/api/accounts/${v.id}/orders`, { symbol: 'BTCUSDT', side: 'buy', qty: 0.5 }, v.token);
+  const f = (await get(`/api/accounts/${v.id}/fills`)).body.fills[0];
+  assert.equal(f.costs.feeBps, 10); assert.ok(Math.abs(f.fee - f.qty * f.price / 1.10 * 0.001) < 0.02, 'fee = 0.10% of EUR notional');
 });
 
 test('SSE stream delivers high-frequency ticks and fills', async () => {

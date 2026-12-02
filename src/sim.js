@@ -104,7 +104,8 @@ export class SimMarket {
  * `barsPerSec` bars per real second. Lets agents backtest at high speed on real data.
  */
 export class ReplayMarket {
-  constructor(symbol, bars, { barsPerSec = 2, ticksPerBar = 8, startIndex = 200, ccy = 'USD', spreadBps = 3, warmup = 200 } = {}) {
+  constructor(symbol, bars, { barsPerSec = 2, ticksPerBar = 8, startIndex = 200, ccy = 'USD', spreadBps = 3, warmup = 200, extra = null } = {}) {
+    this.extra = extra;
     this.symbol = symbol; this.src = bars; this.i = Math.min(startIndex, bars.length - 1); this.k = 0;
     this.barsPerSec = barsPerSec; this.tpb = ticksPerBar; this.ccy = ccy; this.spreadBps = spreadBps; this.paused = false; this.done = false;
     this.sec = bars.length > 1 ? bars[1].time - bars[0].time : 60;
@@ -117,7 +118,7 @@ export class ReplayMarket {
     for (let j = 0; j < this.tpb; j++) { const f = j / (this.tpb - 1) * 3, s = Math.min(2, Math.floor(f)), w = f - s; out.push(pts[s] + (pts[s + 1] - pts[s]) * w); }
     return out;
   }
-  get quote() { const h = this.last * this.spreadBps / 2e4; return { symbol: this.symbol, time: this.clock, last: this.last, bid: this.last - h, ask: this.last + h, ccy: this.ccy }; }
+  get quote() { const h = this.last * this.spreadBps / 2e4; return { symbol: this.symbol, time: this.clock, last: this.last, bid: this.last - h, ask: this.last + h, ccy: this.ccy, ...(this.extra ? this.extra(this.last) : {}) }; }
   step(realDt) {
     if (this.paused || this.done) return [];
     this.carry += this.barsPerSec * this.tpb * realDt; const n = Math.floor(this.carry); this.carry -= n; const out = [];

@@ -2,12 +2,13 @@
 
 Fast, free, open-source TradingView-style charts. It also has a **paper-trading server your AI agents can trade against**.
 
-- **One HTML file, ~130 KB gzipped.** No framework and no CDN. Open `docs/index.html` and it works.
+- **One HTML file, ~145 KB gzipped.** No framework and no CDN. Open `docs/index.html` and it works.
 - **76 indicators** with full settings. The math follows TradingView's formulas and is cross-checked against the [`ta`](https://github.com/bukosabino/ta) library and pandas (`test/compare_ta.py`).
 - **Indicators run in a Web Worker**, and live ticks only patch the newest points. A typical layout on 5,000 bars recomputes in about 10 ms.
 - **High-speed markets:** 1s/5s/15s candles, Binance trade streams, and simulated markets ticking up to 25×/s that you can speed up to 600× real time. You can also replay real history at up to 2,000 bars per second.
 - **Paper trading:** market, limit, stop, stop-limit and bracket orders (take profit + stop loss), with fees, slippage, shorting, leverage limits, EUR/USD conversion, a leaderboard, and fills drawn on the chart.
 - **Built for AI agents:** a REST API, a compact `nec` CLI, and an OpenClaw skill. Risk limits and a kill switch are included.
+- **Real meme coins** 🐸: live on-chain DEX pools (Solana, Base, BNB Chain, Ethereum, …) with history, trending and brand-new pools, plus Binance-listed memes. Paper swaps pay the pool's swap fee, gas, price impact against the pool's real liquidity, and token taxes. Honeypots flagged by GoPlus can't be sold.
 - **Meme coin launchpad** 🪦: simulated tokens on an AMM pool with hidden fates (rug pull, honeypot, soft rug, slow bleed, moon), buy/sell taxes and real price impact.
 - **Interactive Brokers ready:** market data and order routing through IBKR's Client Portal Gateway. **Locked by default**; can be unlocked for paper accounts only.
 
@@ -20,7 +21,7 @@ node server/server.mjs          # Node 22+, no npm install needed
 # open http://localhost:8787
 ```
 
-Without the server, `docs/index.html` still works on its own (GitHub Pages, or straight from disk) with Binance crypto, Twelve Data stocks (free key), CSV import, simulated markets and a local paper account.
+Without the server, `docs/index.html` still works on its own (GitHub Pages, or straight from disk) with Binance crypto, real DEX meme coins, Twelve Data stocks (free key), CSV import, simulated markets and a local paper account.
 
 ## Data sources
 
@@ -32,6 +33,8 @@ Without the server, `docs/index.html` still works on its own (GitHub Pages, or s
 | `FH:AAPL` | Finnhub | `FINNHUB_KEY` env var. Real-time US stock trades via websocket (free plan) |
 | `ALP:AAPL` | Alpaca (free key) | Full-market US bars + real bid/ask, delayed 15 min |
 | `IB:VOW3.DE`, `IB:AAPL` | Interactive Brokers gateway | Delayed free, real-time with subscriptions |
+| `DEX:solana:<pool>`, `DEX:base:0x…` | GeckoTerminal (history) + DexScreener (live) + GoPlus (security) | Real on-chain pools, no key. History from 1-minute candles; quotes every 3 s; prices in USD |
+| `BINANCE:PEPEUSDT`, `WIFUSDT`, … | Binance | Listed memes with a real order book |
 | `MEME:…` | Meme launchpad (simulated) | Rug pulls included |
 | `SIM:CALM` `SIM:TREND` `SIM:FAST` `SIM:CRASH` `SIM:MEME` | Built-in simulator | 24/7, 2–25 ticks/s, stochastic volatility, jumps, crash regimes, adjustable speed |
 | `REPLAY:…` | Replay of any symbol's history | `POST /api/replay`, from 1 to 2,000 bars/s |
@@ -65,6 +68,48 @@ nec kill --as qwen-1        # cancel its orders, block new positions
 nec kill --all              # every account (also the ⛔ button in the Agents tab)
 nec unkill --as qwen-1
 ```
+
+## Real meme coins 🐸
+
+The **Memes** tab has three views:
+
+- **DEX live:** trending or brand-new pools on Solana, Base, BNB Chain, Ethereum or Arbitrum, straight from GeckoTerminal. Each row shows age, liquidity, market cap, the pool fee and **RT**, the cost of buying and selling 100 € straight back.
+- **Binance:** DOGE, SHIB, PEPE, WIF, BONK, FLOKI, TRUMP, PENGU, … with the live spread and the round-trip cost (spread + 2 × 0.10 % taker fee).
+- **Simulated:** the rug-pull launchpad below.
+
+Open a pool and the chart legend shows the DEX, swap fee, gas, liquidity, market cap, round-trip cost and GoPlus red flags (honeypot, buy/sell tax, freeze or mint authority, LP sitting in unlocked wallets, holder concentration).
+
+**How a paper swap on a `DEX:` symbol is priced**
+
+| Cost | Model |
+|---|---|
+| Swap fee | pump.fun bonding curve 1.25 %; PumpSwap 1.25 % → 0.30 % by market-cap tier (approximate); Raydium 0.25 % (or the pool's own rate when GoPlus reports it); v2 pools 0.30 % (PancakeSwap 0.25 %); v3/v4 fee tier from the pool name; Meteora assumed 1 % (dynamic per pool). Assumed values carry `*` in the legend. |
+| Gas | Solana ≈ 0.001 SOL per swap (base + priority fee); Ethereum ≈ 1.5 $; Base/Arbitrum/BNB cents. Native prices come from Binance. |
+| Price impact | constant-product: average price × (1 + order / quote-side depth), where depth = half the pool's USD liquidity (pump.fun curves add their 30 SOL virtual reserve). |
+| Taxes | GoPlus buy/sell tax, charged as a fee. |
+| Honeypot | GoPlus `is_honeypot` / `cannot_sell_all` / 100 % sell tax: buys fill, sells are rejected. |
+| Shorting | impossible (AMM tokens). |
+| Unknown liquidity | the order is rejected instead of being filled at a made-up price. |
+
+Binance symbols (memes or not) now pay Binance's real 0.10 % taker fee on top of the real spread, instead of the account's generic fee. Create an account with `venueFees: false` to keep the old behavior.
+
+`REPLAY` also works on DEX pools: `nec replay DEX:solana:<pool> 1m --speed 20` replays the pool's real 1-minute history. It keeps the pool's fee, gas and taxes, and scales depth with √price, which is how a constant-product pool behaves when nobody adds or removes liquidity.
+
+```
+nec dex trending solana          # what's pumping right now
+nec dex new base                 # pools created in the last minutes
+nec dex search bonk --network solana
+nec dex info DEX:solana:<pool>   # fee, gas, honeypot/tax flags, round-trip cost for 100 / 1000 $
+nec memes --real                 # Binance-listed memes: spread, fee, round trip
+nec buy DEX:solana:<pool> €50 --note "aping"
+```
+
+**Limits, honestly:**
+- GeckoTerminal's free API allows about 10 calls per minute. History is cached and requests are queued, so a fresh chart can take a few seconds. Set `COINGECKO_KEY` (free demo key) for about 30 calls per minute.
+- Second-level DEX history is paid-only, so 1s/5s/15s charts start from 1-minute history and build live bars from then on.
+- Live DEX quotes are snapshots every 3 s, not every swap. Fills don't model MEV, sandwich attacks, failed transactions or bots front-running you, which in real meme trading often cost more than the fee.
+- Concentrated-liquidity pools (Raydium CLMM, Orca, Meteora DLMM, Uniswap v3/v4) are usually deeper near the current price than the constant-product model assumes, so impact there is overstated.
+- GoPlus' Solana checks are in beta. A clean report doesn't mean a token can't rug: a dev can still dump their bag into the pool.
 
 ## Meme coin launchpad 🪦
 
@@ -108,7 +153,7 @@ Everything is JSON and served at `http://127.0.0.1:8787` by default. Calls that 
 | GET | `/api/indicators?symbol=&interval=&studies=rsi,macd(fast=8),bb:20:2&last=3` | indicator values |
 | GET | `/api/indicators/list` | all indicators, inputs, outputs |
 | GET | `/api/search?q=` | symbol search |
-| POST | `/api/accounts` `{name, cash, base, leverage, allowShort, feeBps, minFee, slippageBps}` | → includes `token` |
+| POST | `/api/accounts` `{name, cash, base, leverage, allowShort, feeBps, minFee, slippageBps, venueFees}` | → includes `token` |
 | GET | `/api/accounts/:id` | equity, cash, P&L, positions, open orders, drawdown |
 | POST | `/api/accounts/:id/orders` `{symbol, side, qty \| notional, type, limit, stop, tif, tp, sl, note}` | place (or `{orders:[…]}` for a batch) |
 | DELETE | `/api/accounts/:id/orders[/:orderId]` | cancel one / all |
@@ -118,6 +163,9 @@ Everything is JSON and served at `http://127.0.0.1:8787` by default. Calls that 
 | POST | `/api/markets/SIM:FAST` `{speed, vol, tps, jumps, paused}` | control simulated markets |
 | POST | `/api/replay` `{symbol, interval, speed, bars}` | start a replay market |
 | GET | `/api/memes`, `/api/memes/:symbol` | meme coin launchpad (public stats; fate hidden until it happens) |
+| GET | `/api/memes/binance` | Binance-listed memes: 24 h stats, spread, round-trip cost |
+| GET | `/api/dex/trending?network=solana`, `/api/dex/new?network=`, `/api/dex/search?q=&network=` | real DEX pools |
+| GET | `/api/dex/info?symbol=DEX:…` | pool snapshot, fee model, gas, GoPlus security, round-trip cost |
 | GET/POST | `/api/mode` `{mode: delayed \| live}` | data mode (live locked without IBKR) |
 | GET | `/api/ibkr` | gateway status, trading lock, IBKR accounts |
 | POST | `/api/accounts` `{name, route: "ibkr", ibAccount, limits}` | IBKR-routed account (needs `NEC_IBKR_TRADING`) |
@@ -126,9 +174,9 @@ Everything is JSON and served at `http://127.0.0.1:8787` by default. Calls that 
 | GET | `/api/stream?symbols=A,B&accounts=*&hz=20` | Server-Sent Events: `tick`, `fill`, `order`, `account` |
 
 ### How fills work
-Market and stop orders fill at the current ask (buys) or bid (sells), plus slippage (default 2 bps). Limit orders fill when the market touches the limit, at the limit price or better. The fee is `max(minFee, notional × feeBps)`, by default 5 bps with a 1 € minimum. Bracket orders create a take-profit and a stop-loss that cancel each other. Day orders expire at the end of the UTC day. Account state is saved to `data/paper-state.json`.
+Market and stop orders fill at the current ask (buys) or bid (sells), plus slippage (default 2 bps). Limit orders fill when the market touches the limit, at the limit price or better. The fee is `max(minFee, notional × feeBps)`, by default 5 bps with a 1 € minimum, unless the venue has a real fee (Binance 0.10 %, DEX pool fees + gas). In that case the venue's fee is used and each fill lists its `costs` (fee, gas, tax, price impact). Bracket orders create a take-profit and a stop-loss that cancel each other. Day orders expire at the end of the UTC day. Account state is saved to `data/paper-state.json`.
 
-Meme coins also add AMM price impact and token taxes, and honeypot sells revert. Risk limits are checked before every order.
+Meme coins (simulated and real DEX pools) also add AMM price impact and token taxes, and honeypot sells revert. Risk limits are checked before every order.
 
 **Not modeled:** order-book depth, partial fills, queue position, latency, exchange trading hours, corporate actions and borrow fees. Treat the results as a sanity check for strategies, not as proof that they would make money.
 

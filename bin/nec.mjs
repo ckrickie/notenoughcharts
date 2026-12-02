@@ -22,6 +22,10 @@ const HELP = `nec — NotEnoughCharts paper trading (no real money)
   nec board                            leaderboard of all accounts
   nec markets | sim SYM [--speed X] [--vol V] [--tps N] [--pause|--resume]
   nec memes                            simulated meme coin launchpad (most of them rug)
+  nec memes --real                     real meme coins on Binance (spread, 0.10% fee)
+  nec dex trending|new [network]       real DEX pools right now (default solana; eth, base, bsc, …)
+  nec dex search TEXT [--network N]    find a pool → id DEX:<network>:<pool>
+  nec dex info DEX:…                   price, liquidity, swap fee, network fee, honeypot/tax flags, round-trip cost
   nec limits [--max-order 500] [--max-position 2000] [--max-daily-loss 3] [--max-orders-per-min 10] [--symbols A,B]
   nec kill [--all] | unkill            stop an account (or every account) from opening new positions
   nec mode [delayed|live]              data mode (live is locked until IBKR is connected)
@@ -61,8 +65,8 @@ async function api(method, p, body, auth) {
   return j;
 }
 const out = (j, text) => { if (flags.json) console.log(JSON.stringify(j, null, 0)); else console.log(typeof text === 'function' ? text(j) : text); };
-const n = (x, d) => x == null ? '—' : (Math.abs(x) >= 1000 ? x.toLocaleString('en-US', { maximumFractionDigits: d ?? 2 }) : (+x).toFixed(d ?? (Math.abs(x) >= 1 ? 2 : 6)));
-const pct = (x) => x == null ? '—' : (x >= 0 ? '+' : '') + n(x) + '%';
+const n = (x, d) => x == null ? '—' : (Math.abs(x) >= 1000 ? x.toLocaleString('en-US', { maximumFractionDigits: d ?? 2 }) : d != null ? (+x).toFixed(d) : Math.abs(x) >= 1 || x === 0 ? (+x).toFixed(2) : String(+(+x).toPrecision(4)));
+const pct = (x) => x == null ? '—' : (x >= 0 ? '+' : '') + (+x).toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 }) + '%';
 const qf = (x) => String(+(+x).toFixed(6));
 const sgn = (x) => (x >= 0 ? '+' : '') + n(x);
 const time = (t) => new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ');
@@ -127,7 +131,7 @@ switch (cmd) {
   case 'close': { const a = me(); const j = await api('POST', `/api/accounts/${a.id}/close`, pos[1] && pos[1] !== 'all' ? { symbol: pos[1] } : {}, a.token); out(j, j.orders.map(fmtOrder).join('\n') || 'nothing to close'); break; }
   case 'orders': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/orders?status=${flags.all ? 'all' : 'open'}`); out(j, j.orders.map(fmtOrder).join('\n') || 'no open orders'); break; }
   case 'cancel': { const a = me(); const j = await api('DELETE', `/api/accounts/${a.id}/orders` + (pos[1] && pos[1] !== 'all' ? '/' + pos[1] : ''), null, a.token); out(j, `canceled ${j.canceled}`); break; }
-  case 'fills': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/fills?limit=${pos[1] || 20}`); out(j, j.fills.map((f) => `${time(f.time)} ${f.side.toUpperCase()} ${qf(f.qty)} ${f.symbol} @ ${n(f.price)} fee ${n(f.fee)}${f.realized ? ' realized ' + sgn(f.realized) : ''}${f.note ? ' [' + f.note + ']' : ''}`).join('\n') || 'no fills'); break; }
+  case 'fills': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/fills?limit=${pos[1] || 20}`); out(j, j.fills.map((f) => `${time(f.time)} ${f.side.toUpperCase()} ${qf(f.qty)} ${f.symbol} @ ${n(f.price)} fee ${n(f.fee)}${f.costs?.impactBps ? ' impact ' + f.costs.impactBps + 'bp' : ''}${f.realized ? ' realized ' + sgn(f.realized) : ''}${f.note ? ' [' + f.note + ']' : ''}`).join('\n') || 'no fills'); break; }
   case 'equity': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/equity`); out(j, j.equity.slice(-30).map((e) => `${time(e.t)} ${n(e.v)}`).join('\n')); break; }
   case 'board': case 'leaderboard': { const j = await api('GET', '/api/leaderboard'); out(j, j.leaderboard.map((a, i) => `${i + 1}. ${a.name.padEnd(16)} ${pct(a.returnPct).padStart(8)} equity ${n(a.equity)} ${a.base} maxDD ${n(a.maxDrawdownPct)}% trades ${a.trades}${a.winRatePct != null ? ' win ' + n(a.winRatePct) + '%' : ''}`).join('\n') || 'no accounts'); break; }
   case 'markets': { const j = await api('GET', '/api/markets'); out(j, j.markets.map((m) => `${m.symbol} speed ${m.speed}${m.unit ? ' ' + m.unit : 'x'}${m.paused ? ' PAUSED' : ''}${m.regime ? ' regime ' + m.regime : ''}${m.progress != null ? ' ' + Math.round(m.progress * 100) + '%' : ''}`).join('\n') || 'no simulated markets running'); break; }
@@ -152,7 +156,24 @@ switch (cmd) {
     }
     break;
   }
-  case 'memes': { const j = await api('GET', '/api/memes'); out(j, j.coins.map((c) => `${c.symbol.padEnd(20)} ${c.status.padEnd(8)} ${String(c.ageMin).padStart(4)}m liq ${n(c.liquidityEUR, 0).padStart(8)}€ ${pct(c.changeFromLaunchPct).padStart(9)} LP ${c.lpLocked ? 'locked' : 'UNLOCKED'} dev ${c.devWalletPct}% tax ${c.buyTaxPct}/${c.sellTaxPct}% holders ${c.holders}${c.revealed ? ' → ' + c.revealed : ''}`).join('\n')); break; }
+  case 'memes': if (flags.real) { const j = await api('GET', '/api/memes/binance'); out(j, j.coins.map((c) => `${c.id.padEnd(22)} ${n(c.last).padStart(12)} ${pct(c.chg24).padStart(8)} vol24 ${n(c.volEUR24 / 1e6, 1)}M€ spread ${n(c.spreadBps, 1)}bp fee ${c.feeBps}bp → round trip ${n(c.roundTripPct, 3)}%`).join('\n')); break; } else { const j = await api('GET', '/api/memes'); out(j, j.coins.map((c) => `${c.symbol.padEnd(20)} ${c.status.padEnd(8)} ${String(c.ageMin).padStart(4)}m liq ${n(c.liquidityEUR, 0).padStart(8)}€ ${pct(c.changeFromLaunchPct).padStart(9)} LP ${c.lpLocked ? 'locked' : 'UNLOCKED'} dev ${c.devWalletPct}% tax ${c.buyTaxPct}/${c.sellTaxPct}% holders ${c.holders}${c.revealed ? ' → ' + c.revealed : ''}`).join('\n')); break; }
+  case 'dex': {
+    const sub = pos[1], eur = (x) => x == null ? '—' : x >= 1e6 ? n(x / 1e6, 1) + 'M€' : x >= 1e3 ? n(x / 1e3, 0) + 'k€' : n(x, 0) + '€';
+    const age = (t) => { if (!t) return '?'; const m = (Date.now() / 1000 - t) / 60; return m < 60 ? Math.round(m) + 'm' : m < 2880 ? Math.round(m / 60) + 'h' : Math.round(m / 1440) + 'd'; };
+    const row = (p) => `${p.id}\n   ${p.name.padEnd(22)} ${String(p.dex).padEnd(12)} $${n(p.priceUsd)} 1h ${pct(p.chg?.h1)} 24h ${pct(p.chg?.h24)} liq ${eur(p.liquidityEUR)} mcap ${eur(p.mcapEUR)} age ${age(p.created)}`;
+    if (sub === 'trending' || sub === 'new') { const j = await api('GET', `/api/dex/${sub}?network=${pos[2] || flags.network || 'solana'}`); out(j, j.pools.map(row).join('\n') || 'none'); break; }
+    if (sub === 'search') { const j = await api('GET', `/api/dex/search?q=${encodeURIComponent(pos.slice(2).join(' '))}&network=${flags.network || 'all'}`); out(j, j.pools.map(row).join('\n') || 'no pools'); break; }
+    if (sub === 'info') {
+      const j = await api('GET', '/api/dex/info?symbol=' + encodeURIComponent(pos[2] || die('usage: nec dex info DEX:<network>:<pool>')));
+      const s = j.security, rt = (r) => `${r.pct}% (fees ${r.parts.swapFees}% + impact ${r.parts.impact}% + taxes ${r.parts.taxes}% + network ${r.parts.network}%)`;
+      out(j, [`${j.name} on ${j.dex} (${j.network})  ${j.url || ''}`, `price $${n(j.priceUsd)}  liquidity $${n(j.liquidityUsd, 0)}  mcap $${n(j.mcap, 0)}  24h vol $${n(j.vol?.h24, 0)}  24h ${pct(j.chg?.h24)}`,
+        `swap fee ${j.fee.swapBps / 100}% (${j.fee.source})  network ≈ $${j.fee.networkUsd}/swap${j.fee.concentrated ? '  [concentrated liquidity: real depth near price is usually deeper than modelled]' : ''}`,
+        s ? `security (${s.source}): ${s.canSell === false ? 'CANNOT SELL — honeypot' : 'sellable'}${s.taxBuy || s.taxSell ? ` tax ${(s.taxBuy * 100).toFixed(1)}/${(s.taxSell * 100).toFixed(1)}%` : ''}${s.flags.length ? '  ⚠ ' + s.flags.join('; ') : '  no red flags found'}` : 'security: no data',
+        `round trip 100 USD: ${rt(j.roundTrip100)}`, `round trip 1000 USD: ${rt(j.roundTrip1000)}`].join('\n'));
+      break;
+    }
+    die('usage: nec dex trending|new [network] | search TEXT | info DEX:<network>:<pool>');
+  }
   case 'limits': {
     const a = me(); const map = { 'max-order': 'maxOrderEUR', 'max-position': 'maxPositionEUR', 'max-daily-loss': 'maxDailyLossPct', 'max-orders-per-min': 'maxOrdersPerMin', symbols: 'allowedSymbols' };
     const b = {}; for (const [f, k] of Object.entries(map)) if (flags[f] != null) b[k] = flags[f] === 'off' ? null : flags[f];

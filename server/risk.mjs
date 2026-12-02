@@ -26,7 +26,7 @@ export function checkOrder(acct, o, { position = 0, price, fx = 1, equity, now =
   const reducing = position !== 0 && Math.sign(delta) !== Math.sign(position) && Math.abs(delta) <= Math.abs(position) + 1e-9;
   if (reducing) return null;
   if (acct.killed) return 'kill switch is active for this account (' + acct.killed + ') — only closing orders are allowed';
-  if (L.allowedSymbols?.length && !L.allowedSymbols.some((s) => s === o.symbol || o.symbol.endsWith(':' + s))) return `symbol ${o.symbol} is not in this account's allowed list`;
+  if (L.allowedSymbols?.length && !L.allowedSymbols.some((s) => { const u = o.symbol.toUpperCase(); return s === u || u.endsWith(':' + s); })) return `symbol ${o.symbol} is not in this account's allowed list`;
   if (price > 0) {
     const value = o.qty * price * fx, posValue = Math.abs(after) * price * fx;
     if (L.maxOrderEUR && value > L.maxOrderEUR) return `order value ${value.toFixed(2)} exceeds maxOrderEUR ${L.maxOrderEUR}`;

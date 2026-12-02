@@ -2,6 +2,7 @@
 // Two backends: the NotEnoughCharts server (shared accounts, AI agents) or a local broker in the page.
 import { PaperBroker } from './paper.js';
 import { bucket } from './bars.js';
+import { quoteFromPair, roundTrip, NETWORKS as DEX_NETWORKS } from './dex.js';
 
 export function createTrade(ctx) {
   const { h, icon, fmt, toast, modal, esc, store, server, api, nec } = ctx;
@@ -10,6 +11,7 @@ export function createTrade(ctx) {
     tab: store.get('sideTab', 'watch'), side: 'buy', type: 'market', sizeMode: 'qty',
     account: store.get('tradeAccount', null), watched: new Set(store.get('watchAgents', [])),
     summaries: {}, board: [], fills: {}, lines: [], markers: null, timer: null,
+    memeMode: store.get('memeMode', 'dex'), memeNet: store.get('memeNet', 'solana'), memeKind: store.get('memeKind', 'trending'), real: null, realKey: '', realT: 0, names: store.get('dexNames', {}),
   };
   const tokens = () => store.get('tokens', {}); // {accountId: {token, name}}
 
@@ -18,7 +20,7 @@ export function createTrade(ctx) {
   let saveT; const scheduleSave = () => { clearTimeout(saveT); saveT = setTimeout(() => { try { localStorage.setItem('nec_paper', JSON.stringify(local)); } catch (e) {} }, 500); };
 
   if (!server) {
-    local = new PaperBroker({ onEvent: (e) => { if (e.type === 'fill') { const f = e.fill; ctx.onLocalFill?.(f); toast(`${f.side === 'buy' ? 'Bought' : 'Sold'} ${f.qty} ${f.symbol} @ ${fmt(f.price)}`); } scheduleSave(); schedule(); } });
+    local = new PaperBroker({ fx: ctx.fx, onEvent: (e) => { if (e.type === 'fill') { const f = e.fill; ctx.onLocalFill?.(f); toast(`${f.side === 'buy' ? 'Bought' : 'Sold'} ${f.qty} ${f.symbol} @ ${fmt(f.price)}`); } scheduleSave(); schedule(); } });
     try { local.load(JSON.parse(localStorage.getItem('nec_paper') || 'null')); } catch (e) {}
     if (!Object.keys(local.accounts).length) local.createAccount({ name: 'Me', cash: 10000, base: 'EUR' });
     if (!local.accounts[st.account]) st.account = Object.keys(local.accounts)[0];
@@ -43,7 +45,18 @@ export function createTrade(ctx) {
   function schedule() { if (pending) return; pending = true; setTimeout(() => { pending = false; refresh(); }, 150); }
   async function refresh() {
     try {
-      if (st.tab === 'memes') { st.memes = await ctx.memes(); const ae = document.activeElement; if (!(ae && box()?.contains(ae))) render(); return; }
+      if (st.tab === 'memes') {
+        if (st.memeMode === 'sim') st.memes = await ctx.memes();
+        else { // real markets: refresh every 20 s (GeckoTerminal's free limit is ~10 calls/min)
+          const key = st.memeMode === 'binance' ? 'binance' : `${st.memeKind}:${st.memeNet}`;
+          if (key !== st.realKey || Date.now() - st.realT > 20000) {
+            st.realKey = key; st.realT = Date.now();
+            try { st.real = await ctx.realMemes(st.memeMode === 'binance' ? 'binance' : st.memeKind, st.memeNet); st.realErr = null; for (const p of st.real) if (/^DEX:/.test(p.id)) st.names[p.id] = p.name; store.set('dexNames', Object.fromEntries(Object.entries(st.names).slice(-300))); }
+            catch (e) { st.realErr = e.message; st.real = st.real || []; st.realT = Date.now() - 10000; }
+          }
+        }
+        const ae = document.activeElement; if (!(ae && box()?.contains(ae) && /INPUT|SELECT/.test(ae.tagName))) render(); return;
+      }
       st.board = await B.board();
       if (!st.account || !st.board.some((a) => a.id === st.account)) { st.account = st.board.find((a) => B.canTrade(a.id))?.id || null; store.set('tradeAccount', st.account); }
       const ids = new Set([st.account, ...st.watched].filter(Boolean));
@@ -168,21 +181,50 @@ export function createTrade(ctx) {
   }
   function memesView() {
     const wrap = h('div', { class: 'tp' });
-    wrap.append(h('div', { class: 'muted small' }, 'Simulated meme coins on an AMM pool. A new one launches every few minutes. Most of them rug. Fates stay hidden until they hit; the stats are your only hints.'));
-    const list = st.memes || [];
-    for (const c of list) {
-      const dead = c.status === 'dead', badge = dead ? '🪦' : c.status === 'moon' ? '🚀' : c.status === 'launch' ? '🆕' : c.status === 'fade' ? '📉' : '';
-      wrap.append(h('div', { class: 'tp-row meme' + (dead ? ' dead' : ''), onclick: () => goto(c.symbol) },
-        h('div', {}, h('b', {}, `${badge} ${c.symbol.slice(5)}`), h('div', { class: 'muted small' }, `${c.ageMin} min · liq ${fmt(c.liquidityEUR, 0)} € · ${c.holders} holders`),
-          h('div', { class: 'small' }, h('span', { title: 'Liquidity pool locked?' }, c.lpLocked ? '🔒 LP' : '🔓 LP'), ` · dev ${c.devWalletPct}% · tax ${c.buyTaxPct}/${c.sellTaxPct}%${c.renounced ? ' · renounced' : ''}`),
-          c.revealed ? h('div', { class: 'small ' + (c.revealed === 'moon' ? 'up' : 'down') }, 'Fate: ' + c.revealed + (c.events?.length ? ' — ' + c.events[c.events.length - 1].text : '')) : null),
-        h('b', { class: 'r ' + (c.changeFromLaunchPct >= 0 ? 'up' : 'down') }, (c.changeFromLaunchPct >= 0 ? '+' : '') + fmt(c.changeFromLaunchPct, 1) + '%'), h('span')));
+    const setMode = (k, v) => { st[k] = v; store.set(k, v); st.realKey = ''; st.real = k === 'memeMode' ? null : st.real; render(); refresh(); };
+    wrap.append(h('div', { class: 'seg seg3' }, ...[['dex', 'DEX live'], ['binance', 'Binance'], ['sim', 'Simulated']].map(([k, l]) => h('button', { class: 'seg-b' + (st.memeMode === k ? ' on' : ''), onclick: () => setMode('memeMode', k) }, l))));
+    if (st.memeMode === 'sim') {
+      wrap.append(h('div', { class: 'muted small' }, 'Simulated meme coins on an AMM pool. A new one launches every few minutes. Most of them rug. Fates stay hidden until they hit; the stats are your only hints.'));
+      const list = st.memes || [];
+      for (const c of list) {
+        const dead = c.status === 'dead', badge = dead ? '🪦' : c.status === 'moon' ? '🚀' : c.status === 'launch' ? '🆕' : c.status === 'fade' ? '📉' : '';
+        wrap.append(h('div', { class: 'tp-row meme' + (dead ? ' dead' : ''), onclick: () => goto(c.symbol) },
+          h('div', {}, h('b', {}, `${badge} ${c.symbol.slice(5)}`), h('div', { class: 'muted small' }, `${c.ageMin} min · liq ${fmt(c.liquidityEUR, 0)} € · ${c.holders} holders`),
+            h('div', { class: 'small' }, h('span', { title: 'Liquidity pool locked?' }, c.lpLocked ? '🔒 LP' : '🔓 LP'), ` · dev ${c.devWalletPct}% · tax ${c.buyTaxPct}/${c.sellTaxPct}%${c.renounced ? ' · renounced' : ''}`),
+            c.revealed ? h('div', { class: 'small ' + (c.revealed === 'moon' ? 'up' : 'down') }, 'Fate: ' + c.revealed + (c.events?.length ? ' — ' + c.events[c.events.length - 1].text : '')) : null),
+          h('b', { class: 'r ' + (c.changeFromLaunchPct >= 0 ? 'up' : 'down') }, (c.changeFromLaunchPct >= 0 ? '+' : '') + fmt(c.changeFromLaunchPct, 1) + '%'), h('span')));
+      }
+      if (!list.length) wrap.append(h('div', { class: 'muted small' }, 'Loading launchpad…'));
+      return wrap;
     }
-    if (!list.length) wrap.append(h('div', { class: 'muted small' }, 'Loading launchpad…'));
+    const pc = (x) => x == null ? '—' : (x >= 0 ? '+' : '') + (Math.abs(x) >= 1000 ? fmt(x, 0) : fmt(x, 1)) + '%';
+    const eur = (x) => x == null ? '—' : x >= 1e6 ? fmt(x / 1e6, 1) + 'M €' : x >= 1e3 ? fmt(x / 1e3, 0) + 'k €' : fmt(x, 0) + ' €';
+    const age = (t) => { if (!t) return '?'; const m = (Date.now() / 1000 - t) / 60; return m < 60 ? Math.round(m) + ' min' : m < 2880 ? Math.round(m / 60) + ' h' : Math.round(m / 1440) + ' d'; };
+    if (st.memeMode === 'binance') {
+      wrap.append(h('div', { class: 'muted small' }, 'Real meme coins on Binance spot. Fills use the live bid/ask plus Binance\'s 0.10% taker fee. Round trip = spread + 2 × fee.'));
+      for (const c of st.real || []) wrap.append(h('div', { class: 'tp-row meme', onclick: () => goto(c.id) },
+        h('div', {}, h('b', {}, c.name), h('div', { class: 'muted small' }, `24h vol ${eur(c.volEUR24)} · spread ${c.spreadBps ?? '—'} bp · round trip ${c.roundTripPct ?? '—'}%`)),
+        h('b', { class: 'r ' + (c.chg24 >= 0 ? 'up' : 'down') }, pc(c.chg24)), h('span')));
+    } else {
+      wrap.append(h('div', { class: 'meme-ctl' },
+        h('select', { onchange: (e) => setMode('memeNet', e.target.value) }, ...['solana', 'base', 'bsc', 'eth', 'arbitrum'].map((n) => h('option', { value: n, ...(n === st.memeNet ? { selected: '' } : {}) }, DEX_NETWORKS[n].name))),
+        h('div', { class: 'seg' }, ...[['trending', 'Trending'], ['new', 'New pools']].map(([k, l]) => h('button', { class: 'seg-b' + (st.memeKind === k ? ' on' : ''), onclick: () => setMode('memeKind', k) }, l)))));
+      wrap.append(h('div', { class: 'muted small' }, 'Real pools, right now (GeckoTerminal / DexScreener). Paper swaps pay the pool fee, gas, price impact vs. real liquidity and token taxes; GoPlus honeypots can\'t be sold. “RT” = cost of buying and instantly selling 100 €.'));
+      for (const p of st.real || []) {
+        const q = quoteFromPair({ ...p, labels: [] }, {}), rt = p.liquidityUsd >= 500 ? Math.min(100, roundTrip(q, 108).pct) : null, risky = !(p.liquidityUsd >= 5000);
+        wrap.append(h('div', { class: 'tp-row meme' + (risky ? ' dead' : ''), onclick: () => goto(p.id) },
+          h('div', {}, h('b', {}, p.name), h('div', { class: 'muted small' }, `${p.dex} · ${age(p.created)} · liq ${eur(p.liquidityEUR)} · mcap ${eur(p.mcapEUR)}`),
+            h('div', { class: 'small' }, `1h ${pc(p.chg?.h1)} · vol 24h ${eur(p.vol?.h24 != null && p.liquidityEUR && p.liquidityUsd ? p.vol.h24 * p.liquidityEUR / p.liquidityUsd : null)} · fee ${q.feeBps / 100}% · `, h('span', { class: rt == null || rt > 5 ? 'down' : '' }, `RT ${rt == null ? 'no liquidity' : rt >= 100 ? '≥100%' : rt + '%'}`))),
+          h('b', { class: 'r ' + ((p.chg?.h24 ?? 0) >= 0 ? 'up' : 'down') }, pc(p.chg?.h24)), h('span')));
+      }
+    }
+    if (st.realErr) wrap.append(h('div', { class: 'small down' }, st.realErr));
+    else if (!st.real) wrap.append(h('div', { class: 'muted small' }, 'Loading…'));
+    else if (!st.real.length) wrap.append(h('div', { class: 'muted small' }, 'Nothing here right now.'));
     return wrap;
   }
-  const short = (s) => s.replace(/^(BINANCE|STOOQ|TD|FH|ALP|IB):/, '');
-  const goto = (sym) => ctx.load(server ? 'nec' : (/^(SIM|MEME):/.test(sym) ? 'sim' : 'bn'), sym);
+  const short = (s) => /^DEX:/.test(s) ? (st.names[s] || (ctx.getL().sym === s && ctx.getS().meta?.name) || 'DEX ' + s.split(':')[2].slice(0, 6) + '…') : s.replace(/^(BINANCE|STOOQ|TD|FH|ALP|IB):/, '');
+  const goto = (sym) => ctx.load(server ? 'nec' : /^(SIM|MEME):/.test(sym) ? 'sim' : /^DEX:/.test(sym) ? 'dx' : 'bn', server ? sym : sym.replace(/^BINANCE:/, ''));
   const confirmBox = (msg, yes, label = 'Reset') => { const close = modal('Are you sure?', h('div', {}, h('p', {}, msg), h('div', { class: 'row end' }, h('button', { class: 'btn', onclick: () => close() }, 'Cancel'), h('button', { class: 'btn danger', onclick: () => { close(); yes(); } }, label)))); };
   async function act(fn, okMsg) { try { const r = await fn(); if (okMsg) toast(okMsg); else if (r?.status) toast(`${r.side?.toUpperCase() || ''} ${r.qty ?? ''} → ${r.status}${r.avgFill ? ' @ ' + fmt(r.avgFill) : ''}`); } catch (e) { toast(e.message, 4000); } loadFills(); refresh(); }
   function newAccount() {

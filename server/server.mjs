@@ -15,14 +15,14 @@ import { SIM_PRESETS } from '../src/sim.js';
 import { IbkrClient, ibkrTradingMode, isPaperAccount } from './ibkr.mjs';
 import { checkOrder, sanitizeLimits, IBKR_DEFAULT_LIMITS } from './risk.mjs';
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (name, d) => { const i = process.argv.indexOf('--' + name); return i > 0 ? process.argv[i + 1] : process.env['NEC_' + name.toUpperCase()] ?? d; };
 
 export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = path.join(ROOT, 'data'), hub: hubOpt, ibkr: ibkrOpt, quiet = false } = {}) {
   const log = quiet ? () => {} : (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
   const ibkr = ibkrOpt !== undefined ? ibkrOpt : process.env.IBKR_GATEWAY ? new IbkrClient({ log }) : null;
-  const hub = hubOpt || new FeedHub({ tdKey: process.env.TWELVEDATA_KEY || '', finnhubKey: process.env.FINNHUB_KEY || '', alpacaKey: process.env.ALPACA_KEY_ID || '', alpacaSecret: process.env.ALPACA_SECRET_KEY || '', ibkr, mode: process.env.NEC_DATA_MODE || 'delayed', log });
+  const hub = hubOpt || new FeedHub({ tdKey: process.env.TWELVEDATA_KEY || '', finnhubKey: process.env.FINNHUB_KEY || '', alpacaKey: process.env.ALPACA_KEY_ID || '', alpacaSecret: process.env.ALPACA_SECRET_KEY || '', cgKey: process.env.COINGECKO_KEY || '', ibkr, mode: process.env.NEC_DATA_MODE || 'delayed', log });
   if (ibkr && !hub.ibkr) hub.ibkr = ibkr;
   const ibCheck = setInterval(() => hub.checkIbkr(), 30000); ibCheck.unref?.(); await hub.checkIbkr();
   if (ibkr) log(`IBKR gateway ${hub.ib.authenticated ? 'connected' : hub.ib.reachable ? 'reachable, NOT logged in' : 'not reachable'} · trading: ${ibkrTradingMode().toUpperCase()}`);
@@ -90,7 +90,7 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   };
 
   const routes = [
-    ['GET', /^\/api\/health$/, () => ({ ok: true, name: 'NotEnoughCharts', version: VERSION, time: Date.now() / 1000, data: hub.modeInfo(), feeds: { binance: true, stooq: true, alpaca: !!hub.alpacaKey, twelvedata: !!hub.tdKey, finnhub: !!hub.finnhubKey, ibkr: hub.ib, fx: hub.fxSource }, ibkrTrading: ibkrTradingMode(), accounts: Object.keys(broker.accounts).length, markets: hub.listMarkets().length })],
+    ['GET', /^\/api\/health$/, () => ({ ok: true, name: 'NotEnoughCharts', version: VERSION, time: Date.now() / 1000, data: hub.modeInfo(), feeds: { binance: true, dex: 'GeckoTerminal (history) + DexScreener (quotes) + GoPlus (security)', stooq: true, alpaca: !!hub.alpacaKey, twelvedata: !!hub.tdKey, finnhub: !!hub.finnhubKey, ibkr: hub.ib, fx: hub.fxSource }, ibkrTrading: ibkrTradingMode(), accounts: Object.keys(broker.accounts).length, markets: hub.listMarkets().length })],
     ['GET', /^\/api\/mode$/, () => hub.modeInfo()],
     ['POST', /^\/api\/mode$/, (q, b) => hub.setMode(b.mode)],
     ['GET', /^\/api\/ibkr$/, async () => { await hub.checkIbkr(); const out = { configured: !!ibkr, gateway: hub.ib, trading: ibkrTradingMode(), note: tradingNote() }; if (hub.ib.authenticated) try { out.accounts = (await ibkr.accounts()).accounts.map((a) => ({ id: a, paper: isPaperAccount(a) })); } catch (e) { out.error = e.message; } return out; }],
@@ -98,8 +98,8 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     ['GET', /^\/api\/symbols$/, () => ({ sims: Object.entries(SIM_PRESETS).map(([id, p]) => ({ id, name: p.name, ticksPerSec: p.tps, vol: p.vol })), examples: ['BTCUSDT', 'ETHUSDT', 'SIM:FAST', 'AAPL', 'VOW3.DE', 'BABA', '4751.JP'], intervals: Object.keys(IV_SEC), markets: hub.listMarkets() })],
     ['GET', /^\/api\/search$/, async (q) => ({ results: await hub.search(q.get('q')) })],
     ['GET', /^\/api\/resolve$/, (q) => { const r = hub.resolve(q.get('symbol')); return { ...r, ccy: hub.ccyOf(r) }; }],
-    ['GET', /^\/api\/quote$/, async (q) => { const syms = String(q.get('symbol') || q.get('symbols') || '').split(',').filter(Boolean); if (!syms.length) throw new FeedError('symbol required'); const out = await Promise.all(syms.map(async (s) => { try { const t = await hub.waitQuote(s); return t ? { symbol: t.symbol, last: t.last, bid: t.bid, ask: t.ask, time: t.time, ccy: t.ccy, delayed: !!t.delayed, feed: t.feed || hub.feedOf(hub.resolve(t.symbol)), ...(t.canSell === false ? { canSell: false } : {}), ...(t.liquidity ? { liquidityEUR: Math.round(t.liquidity), taxBuy: t.taxBuy, taxSell: t.taxSell } : {}) } : { symbol: hub.resolve(s).id, error: 'no quote yet' }; } catch (e) { return { symbol: s, error: e.message }; } })); return syms.length === 1 ? out[0] : { quotes: out }; }],
-    ['GET', /^\/api\/bars$/, async (q) => { const r = await hub.bars(q.get('symbol'), q.get('interval') || '1h', { limit: q.get('limit'), before: q.get('before') ? +q.get('before') : undefined }); return { symbol: r.id, ccy: r.ccy, feed: r.feed, interval: q.get('interval') || '1h', bars: r.bars }; }],
+    ['GET', /^\/api\/quote$/, async (q) => { const syms = String(q.get('symbol') || q.get('symbols') || '').split(',').filter(Boolean); if (!syms.length) throw new FeedError('symbol required'); const out = await Promise.all(syms.map(async (s) => { try { const t = await hub.waitQuote(s); return t ? { symbol: t.symbol, last: t.last, bid: t.bid, ask: t.ask, time: t.time, ccy: t.ccy, delayed: !!t.delayed, feed: t.feed || hub.feedOf(hub.resolve(t.symbol)), ...(t.canSell === false ? { canSell: false } : {}), ...(t.liquidity ? { liquidity: Math.round(t.liquidity), liquidityCcy: t.ccy, taxBuy: t.taxBuy, taxSell: t.taxSell } : {}), ...(t.feeBps != null ? { feeBps: t.feeBps, netFee: t.netFee, venue: t.venue } : {}) } : { symbol: hub.resolve(s).id, error: 'no quote yet' }; } catch (e) { return { symbol: s, error: e.message }; } })); return syms.length === 1 ? out[0] : { quotes: out }; }],
+    ['GET', /^\/api\/bars$/, async (q) => { const r = await hub.bars(q.get('symbol'), q.get('interval') || '1h', { limit: q.get('limit'), before: q.get('before') ? +q.get('before') : undefined }); return { symbol: r.id, ...(r.name ? { name: r.name } : {}), ccy: r.ccy, feed: r.feed, interval: q.get('interval') || '1h', bars: r.bars }; }],
     ['GET', /^\/api\/indicators\/list$/, () => ({ indicators: INDICATORS.filter((d) => d.special !== 'vpvr').map((d) => ({ id: d.id, name: d.name, overlay: !!d.overlay, inputs: d.inputs.map((i) => `${i.k}=${i.d}`), outputs: d.outputs.map((o) => o.k) })) })],
     ['GET', /^\/api\/indicators$/, async (q) => indicatorsFor(q)],
     ['POST', /^\/api\/accounts$/, async (q, b) => {
@@ -132,6 +132,9 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     ['POST', /^\/api\/accounts\/([^/]+)\/close$/, async (q, b, m, tok) => { const a = broker.auth(m[1], tok); if (a.route === 'ibkr') return { orders: await ibClose(a, b.symbol) }; const sym = b.symbol ? hub.resolve(b.symbol).id : 'all'; return { orders: broker.closePosition(m[1], sym) }; }],
     ['GET', /^\/api\/markets$/, () => ({ markets: hub.listMarkets() })],
     ['GET', /^\/api\/memes$/, () => ({ note: 'Simulated meme coins on an AMM. Most rug. Fate stays hidden until it happens.', coins: hub.memes().list() })],
+    ['GET', /^\/api\/dex\/(trending|new|search)$/, async (q, b, m) => { const network = q.get('network') || 'solana'; return { network, source: 'GeckoTerminal / DexScreener (real on-chain pools, prices in USD)', pools: await hub.dexList(m[1], network, q.get('q')) }; }],
+    ['GET', /^\/api\/dex\/info$/, async (q) => hub.dexInfo(q.get('symbol') || q.get('id'))],
+    ['GET', /^\/api\/memes\/binance$/, async () => ({ note: 'Real meme coins on Binance spot: real order book spread, 0.10% taker fee.', coins: await hub.binanceMemes() })],
     ['GET', /^\/api\/memes\/(.+)$/, (q, b, m) => hub.market(hub.resolve(decodeURIComponent(m[1])).id).info()],
     ['POST', /^\/api\/markets\/(.+)$/, (q, b, m) => hub.control(decodeURIComponent(m[1]), b)],
     ['POST', /^\/api\/replay$/, async (q, b) => hub.startReplay(b.symbol, b.interval || '1m', { bars: b.bars || 2000, speed: b.speed || 10, start: b.start || 200 })],
