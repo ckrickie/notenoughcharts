@@ -38,15 +38,16 @@ test.before(async () => {
   srv = await createServer({ port: 0, dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'nec-ib-')), hub: new FeedHub({ fetch: fetchStub, ibkr: ib }), ibkr: ib, quiet: true });
   base = `http://127.0.0.1:${srv.port}`;
 });
+const own = (m, p, b) => fetch(base + p, { method: m, headers: { 'content-type': 'application/json', 'x-nec-owner': srv.ownerKey }, body: b ? JSON.stringify(b) : undefined }).then(async (r) => ({ status: r.status, body: await r.json() }));
 test.after(async () => { await srv.close(); mock.close(); delete process.env.NEC_IBKR_TRADING; });
 
 test('data modes: delayed by default, live unlocks only with a logged-in gateway', async () => {
   let m = (await call('GET', '/api/mode')).body; assert.equal(m.mode, 'delayed'); assert.equal(m.live.locked, false);
   gw.authenticated = false; await srv.hub.checkIbkr();
-  const locked = await call('POST', '/api/mode', { mode: 'live' }); assert.equal(locked.status, 423); assert.match(locked.body.error, /not logged in/);
+  const locked = await own('POST', '/api/mode', { mode: 'live' }); assert.equal(locked.status, 423); assert.match(locked.body.error, /not logged in/);
   gw.authenticated = true; await srv.hub.checkIbkr();
-  m = (await call('POST', '/api/mode', { mode: 'live' })).body; assert.equal(m.mode, 'live');
-  await call('POST', '/api/mode', { mode: 'delayed' });
+  m = (await own('POST', '/api/mode', { mode: 'live' })).body; assert.equal(m.mode, 'live');
+  await own('POST', '/api/mode', { mode: 'delayed' });
 });
 
 test('IBKR market data: symbol mapping, delayed flag, history', async () => {
@@ -60,10 +61,10 @@ test('IBKR market data: symbol mapping, delayed flag, history', async () => {
 
 test('IBKR trading is locked by default, paper-only when unlocked for paper', async () => {
   delete process.env.NEC_IBKR_TRADING;
-  assert.equal((await call('POST', '/api/accounts', { name: 'ib-bot', route: 'ibkr' })).status, 423);
+  assert.equal((await own('POST', '/api/accounts', { name: 'ib-bot', route: 'ibkr' })).status, 423);
   process.env.NEC_IBKR_TRADING = 'paper';
-  const real = await call('POST', '/api/accounts', { name: 'ib-real', route: 'ibkr', ibAccount: 'U999' }); assert.equal(real.status, 423); assert.match(real.body.error, /real-money/);
-  const a = (await call('POST', '/api/accounts', { name: 'ib-bot', route: 'ibkr', ibAccount: 'DU123' })).body;
+  const real = await own('POST', '/api/accounts', { name: 'ib-real', route: 'ibkr', ibAccount: 'U999' }); assert.equal(real.status, 423); assert.match(real.body.error, /real-money/);
+  const a = (await own('POST', '/api/accounts', { name: 'ib-bot', route: 'ibkr', ibAccount: 'DU123' })).body;
   assert.equal(a.paper, true); assert.equal(a.limits.maxOrderEUR, 1000, 'safe default limits');
 
   const big = (await call('POST', `/api/accounts/${a.id}/orders`, { symbol: 'VOW3.DE', side: 'buy', qty: 50 }, a.token)).body;
@@ -78,12 +79,15 @@ test('IBKR trading is locked by default, paper-only when unlocked for paper', as
   const k = (await call('POST', `/api/accounts/${a.id}/kill`, {}, a.token)).body; assert.equal(k.canceled, 1); assert.deepEqual(gw.canceled, ['888']);
   const blocked = (await call('POST', `/api/accounts/${a.id}/orders`, { symbol: 'VOW3.DE', side: 'buy', qty: 1 }, a.token)).body; assert.match(blocked.reason, /kill switch/);
   const closing = (await call('POST', `/api/accounts/${a.id}/orders`, { symbol: 'VOW3.DE', side: 'sell', qty: 5 }, a.token)).body; assert.equal(closing.id, '777', 'closing still allowed');
+  assert.equal((await call('POST', `/api/accounts/${a.id}/unkill`, {}, a.token)).status, 403, 'an agent cannot release its own kill switch');
+  assert.equal((await call('POST', `/api/accounts/${a.id}/limits`, { maxOrderEUR: 1e9 }, a.token)).status, 403, 'nor raise its limits');
   process.env.NEC_IBKR_TRADING = 'off';
   assert.match((await call('POST', `/api/accounts/${a.id}/orders`, { symbol: 'VOW3.DE', side: 'sell', qty: 1 }, a.token)).body.reason, /locked/);
 });
 
 test('risk limits on simulated accounts and rug-pull meme coins', async () => {
-  const a = (await call('POST', '/api/accounts', { name: 'degen-bot', cash: 1000, limits: { maxOrderEUR: 200, maxOrdersPerMin: 3 } })).body;
+  assert.equal((await call('POST', '/api/accounts', { name: 'sneaky', limits: { maxOrderEUR: 1e9 } })).status, 403, 'agents cannot pick their own limits');
+  const a = (await own('POST', '/api/accounts', { name: 'degen-bot', cash: 1000, limits: { maxOrderEUR: 200, maxOrdersPerMin: 3 } })).body;
   const memes = (await call('GET', '/api/memes')).body.coins; assert.ok(memes.length >= 5);
   const alive = memes.find((c) => c.status !== 'dead' && c.liquidityEUR > 1000) || memes[0];
   const r1 = (await call('POST', `/api/accounts/${a.id}/orders`, { symbol: alive.symbol, side: 'buy', notional: 500 }, a.token)).body; assert.match(String(r1.reason), /maxOrderEUR/, JSON.stringify(r1));

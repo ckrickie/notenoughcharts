@@ -79,7 +79,7 @@ body.watch-open #watch { width: 320px; }
 .tp-row.ag { grid-template-columns: auto 1fr auto; }
 .tp-row .r { text-align: right; }
 .tp-row.meme { grid-template-columns: 1fr auto 0; } .tp-row.meme.dead { opacity: .55; }
-.seg.seg3 { grid-template-columns: 1fr 1fr 1fr; margin-bottom: 6px; }
+.seg.seg3 { grid-template-columns: 1fr 1fr 1fr; margin-bottom: 6px; } .seg.seg4 { grid-template-columns: 1fr 1fr 1fr 1fr; margin-bottom: 6px; }
 .meme-ctl { display: grid; grid-template-columns: auto 1fr; gap: 6px; margin-bottom: 6px; } .meme-ctl select { background: var(--bg2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 4px; }
 .seg-b.on { color: var(--text); border-color: var(--accent); }
 .lg-meme { margin: 1px 0 3px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

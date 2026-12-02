@@ -1,7 +1,7 @@
 // NotEnoughCharts — app shell. Incremental chart updates, worker-computed studies,
 // stale-while-revalidate data, drawings, persistent layout.
 import { INDICATORS, BY_ID, defaults, run } from './indicators.js';
-import { PROVIDERS, INTERVALS, ivSec, loadSeries, saveSeries, NetworkBlocked, lastFromCache, SERVER, api, dexClient, binanceMemes, usdToEur, usdEurSync } from './data.js';
+import { PROVIDERS, INTERVALS, ivSec, loadSeries, saveSeries, NetworkBlocked, lastFromCache, SERVER, api, dexClient, binanceMemes, usdToEur, usdEurSync, ownerKey } from './data.js';
 import { BarBuilder, bucket } from './bars.js';
 import { createTrade } from './trade.js';
 import { Drawings, TOOLS } from './drawings.js';
@@ -439,7 +439,7 @@ async function load(src = L.src, sym = L.sym, iv = L.iv) {
     });
     if (token !== S.loadToken) return;
     if (!gotAny) throw new Error('No data returned.');
-    startLive(); S.dexInfo = null; refreshDexInfo();
+    startLive(); S.dexInfo = null; refreshDexInfo(); S.pumpInfo = null; refreshPumpInfo();
   } catch (e) {
     if (token !== S.loadToken) return;
     if (e instanceof NetworkBlocked) {
@@ -514,9 +514,9 @@ async function onRangeChange(r) {
 }
 
 // ------------------------------------------------------------------ header, legend
-const srcTag = (src, sym = '') => src === 'nec' ? ({ BINANCE: 'Binance', STOOQ: 'Stooq (delayed)', TD: 'Twelve Data', FH: 'Finnhub', SIM: 'Simulated', REPLAY: 'Replay', DEX: 'DEX · ' + (sym.split(':')[1] || '') }[sym.split(':')[0]] || 'Server') : ({ bn: 'Binance', td: 'Twelve Data', demo: 'Demo', csv: 'CSV', sim: 'Simulated', dx: 'DEX · ' + (sym.split(':')[1] || '') }[src] || src);
+const srcTag = (src, sym = '') => src === 'nec' ? ({ BINANCE: 'Binance', STOOQ: 'Stooq (delayed)', TD: 'Twelve Data', FH: 'Finnhub', SIM: 'Simulated', REPLAY: 'Replay', PUMP: 'pump.fun', DEX: 'DEX · ' + (sym.split(':')[1] || '') }[sym.split(':')[0]] || 'Server') : ({ bn: 'Binance', td: 'Twelve Data', demo: 'Demo', csv: 'CSV', sim: 'Simulated', dx: 'DEX · ' + (sym.split(':')[1] || '') }[src] || src);
 /** what to show for a symbol: DEX pool addresses are unreadable, use the pool name */
-const dispSym = () => /^DEX:/.test(L.sym) ? (S.meta.name && S.meta.name !== L.sym ? S.meta.name : L.sym.split(':')[2].slice(0, 8) + '…') : L.sym;
+const dispSym = () => /^PUMP:/.test(L.sym) && S.meta.name && S.meta.name !== L.sym ? S.meta.name : /^DEX:/.test(L.sym) ? (S.meta.name && S.meta.name !== L.sym ? S.meta.name : L.sym.split(':')[2].slice(0, 8) + '…') : L.sym;
 function renderHeader() {
   const b = S.bars, n = b.length; if (!n) return;
   const last = b[n - 1], prev = b[n - 2] || last, ch = last.close - prev.close, pct = (ch / prev.close) * 100;
@@ -534,6 +534,7 @@ function renderLegend() {
     h('div', { class: 'lg-title' }, overlays.length ? h('button', { class: 'lg-fold', title: 'Show/hide indicator legend', onclick: (e) => { const c = !main.classList.contains('collapsed'); main.classList.toggle('collapsed', c); store.set('lgCollapsed', c); e.currentTarget.textContent = c ? `▸ ${overlays.length}` : '▾'; } }, collapsed ? `▸ ${overlays.length}` : '▾') : null, h('b', {}, dispSym()), ' · ', INTERVALS.find((i) => i.id === L.iv)?.label || L.iv, ' · ', srcTag(L.src, L.sym), S.meta.currency ? ' · ' + S.meta.currency : '', h('span', { class: 'lg-ohlc', id: 'lgOhlc' })));
   box.append(main);
   if (/^MEME:/.test(L.sym)) { const m = S.memeInfo; main.append(h('div', { class: 'lg-meme small' + (m?.status === 'dead' ? ' down' : ''), id: 'lgMeme' }, memeLine(m))); }
+  if (/^PUMP:/.test(L.sym)) main.append(h('div', { class: 'lg-meme small', id: 'lgPump' }, pumpLine(S.pumpInfo)));
   if (/^DEX:/.test(L.sym)) { const d = S.dexInfo; main.append(h('div', { class: 'lg-meme small' + (d?.security?.canSell === false ? ' down' : ''), id: 'lgDex', title: d?.security?.flags?.join('\n') || '' }, dexLine(d))); }
   for (const st of overlays) main.append(legendRow(st));
   for (const st of paneStudies()) box.append(h('div', { class: 'lg lg-pane', 'data-uid': st.uid }, legendRow(st)));
@@ -669,6 +670,13 @@ const dexLine = (d) => {
   const s = d.security, r = d.usdToEur, flags = s ? (s.canSell === false ? '☠ HONEYPOT — cannot sell' : s.flags.length ? '⚠ ' + s.flags.join(' · ') : '✓ no red flags (GoPlus)') : 'security: no data';
   return `${d.dex} · fee ${d.fee.swapBps / 100}%${/assumed|approx/.test(d.fee.source) ? '*' : ''} · gas ≈${fmt(d.fee.networkUsd * (r || 0.92), 2)} € · liq ${eurK(d.liquidityUsd || 0, r)} · mcap ${eurK(d.mcap || 0, r)} · 100 € round trip ≈ ${d.roundTrip100.pct}% · ${flags}`;
 };
+const pumpLine = (c) => !c ? 'pump.fun coin · loading…' : `${c.name ? c.name.slice(0, 40) + ' · ' : ''}${c.status === 'curve' ? `curve ${fmt(c.curvePct, 1)}% (${fmt(c.curveSol, 2)} SOL in)` : c.status} · mcap ${fmt(c.mcapSol, 1)} SOL${c.mcapEUR != null ? ` (${fmt(c.mcapEUR, 0)} €)` : ''} · age ${c.ageSec < 120 ? c.ageSec + ' s' : c.ageSec < 3600 ? Math.round(c.ageSec / 60) + ' min' : Math.round(c.ageSec / 3600) + ' h'} · dev bought ${c.devBuyPct}%${c.devSoldPct ? `, sold ${c.devSoldPct}%` : ''} · from ATH ${fmt(c.fromAthPct, 1)}% · fee ${c.feePct}% per side · data ${c.dataAgeSec}s old`;
+async function refreshPumpInfo() {
+  if (!/^PUMP:/.test(L.sym)) { S.pumpInfo = null; return; } const sym = L.sym;
+  try { const c = await api('GET', '/api/pump/coin?symbol=' + sym); if (sym !== L.sym) return; S.pumpInfo = c; if (c.name && S.meta.name !== c.name) { S.meta.name = c.name.slice(0, 24); renderToolbar(); }
+    const el = document.getElementById('lgPump'); if (el) el.textContent = pumpLine(c); else renderLegend(); } catch (e) { const el = document.getElementById('lgPump'); if (el) el.textContent = 'pump.fun coin · ' + e.message; }
+}
+setInterval(refreshPumpInfo, 5000);
 async function refreshDexInfo() {
   if (!/^DEX:/.test(L.sym)) { if (!/^REPLAY:/.test(L.sym)) S.dexInfo = null; return; }
   const sym = L.sym;
@@ -810,6 +818,11 @@ function dataModeBox() {
     try {
       const [m, ib] = await Promise.all([api('GET', '/api/mode'), api('GET', '/api/ibkr')]); box.innerHTML = '';
       const btn = (mode, label) => h('button', { class: 'btn small' + (m.mode === mode ? ' primary' : ''), disabled: mode === 'live' && m.live.locked, title: mode === 'live' && m.live.locked ? m.live.reason : '', onclick: async () => { try { await api('POST', '/api/mode', { mode }); toast('Data mode: ' + mode); draw(); load(); } catch (e) { toast(e.message, 5000); } } }, label);
+      const who = await api('GET', '/api/whoami').catch(() => ({ owner: false }));
+      const keyIn = h('input', { type: 'password', placeholder: 'own_… (printed when the server starts)', value: ownerKey.get(), style: 'width:220px' });
+      box.append(h('label', {}, h('span', {}, 'Owner key'), h('span', { class: 'row' }, keyIn, h('button', { class: 'btn small', onclick: () => { ownerKey.set(keyIn.value.trim()); toast(keyIn.value.trim() ? 'Owner key saved in this browser' : 'Owner key removed'); draw(); } }, 'Save'))),
+        h('p', { class: 'muted small' }, who.owner ? '✓ Owner: coin names visible, you can unkill, change limits and reset accounts.' : 'Not set: you see what agents see (no coin names) and cannot release kill switches. The key is in the server log and in data/secrets.json — never give it to an agent.'),
+        ...(who.halted ? [h('p', {}, h('button', { class: 'btn small primary', disabled: !who.owner, onclick: async () => { try { await api('POST', '/api/resume', {}); toast('Global kill switch released'); draw(); } catch (e) { toast(e.message, 5000); } } }, 'Release global kill switch'), h('span', { class: 'muted small' }, ' ' + who.halted))] : []));
       box.append(h('label', {}, h('span', {}, 'Stock data mode'), h('span', { class: 'row' }, btn('delayed', 'Delayed (free)'), btn('live', m.live.locked ? '🔒 Live' : 'Live'))),
         h('p', { class: 'muted small' }, m.live.locked ? 'Live is locked: ' + m.live.reason : 'Live available through Interactive Brokers (real-time needs IBKR market data subscriptions; without them IBKR sends delayed prices).'),
         h('p', { class: 'muted small' }, `IBKR gateway: ${ib.configured ? (ib.gateway.authenticated ? 'logged in' : ib.gateway.reachable ? 'reachable, not logged in' : 'not reachable') : 'not configured'} · Order routing: ${ib.trading.toUpperCase()}. ${ib.note}`));
@@ -902,8 +915,8 @@ function buildUI() {
   $('#watchBtn').onclick = () => toggleWatch();
   usdToEur(); // warm the EUR rate for local paper fills
   trade = createTrade({ fx: (c, b) => c === b ? 1 : /^(USD|USDT|USDC|FDUSD)$/.test(c) && b === 'EUR' ? usdEurSync() : 1, h, icon, fmt: (x, d) => fmt(x, d), toast, modal, esc, store, server: SERVER, api, nec: PROVIDERS.nec, getL: () => L, getS: () => S, memes: async () => SERVER ? (await api('GET', '/api/memes')).coins : PROVIDERS.sim.memes().list(),
-    realMemes: async (kind, network) => kind === 'binance' ? (SERVER ? (await api('GET', '/api/memes/binance')).coins : await binanceMemes())
-      : SERVER ? (await api('GET', `/api/dex/${kind}?network=${network}`)).pools : await (async () => { const r = await usdToEur(); return (await (kind === 'new' ? dexClient.newPools(network) : dexClient.trending(network))).map((p) => ({ ...p, liquidityEUR: p.liquidityUsd == null ? null : Math.round(p.liquidityUsd * r), mcapEUR: p.mcap == null ? null : Math.round(p.mcap * r) })); })(), onLocalFill: (f) => { if (f.symbol.startsWith('MEME:')) try { PROVIDERS.sim.market(f.symbol).onTrade(f.side, f.qty * f.price); } catch (e) {} }, getMain: () => mainSeries, load: (src, sym) => load(src, sym, PROVIDERS[src].intervals.includes(L.iv) ? L.iv : '1m'), lastQuote: () => S.lastQuote || (S.bars.length ? (() => { const b = S.bars[S.bars.length - 1]; return { symbol: L.sym, last: b.close, bid: b.close, ask: b.close, time: b.time, ccy: S.meta.currency || 'USD' }; })() : null) });
+    realMemes: async (kind, network) => kind === 'pump' ? (await api('GET', `/api/pump/feed?sort=${network}&limit=40`)).coins : kind === 'binance' ? (SERVER ? (await api('GET', '/api/memes/binance')).coins : await binanceMemes())
+      : SERVER ? (await api('GET', `/api/dex/${kind}?network=${network}`)).pools : await (async () => { const r = await usdToEur(); return (await (kind === 'new' ? dexClient.newPools(network) : dexClient.trending(network))).map((p) => ({ ...p, liquidityEUR: p.liquidityUsd == null ? null : Math.round(p.liquidityUsd * r), mcapEUR: p.mcap == null ? null : Math.round(p.mcap * r) })); })(), onLocalFill: (f) => { if (f.symbol.startsWith('MEME:')) try { PROVIDERS.sim.market(f.symbol).onTrade(f.side, f.qty * f.price); } catch (e) {} }, getMain: () => mainSeries, load: (src, sym, iv) => load(src, sym, iv || (PROVIDERS[src].intervals.includes(L.iv) ? L.iv : '1m')), lastQuote: () => S.lastQuote || (S.bars.length ? (() => { const b = S.bars[S.bars.length - 1]; return { symbol: L.sym, last: b.close, bid: b.close, ask: b.close, time: b.time, ccy: S.meta.currency || 'USD' }; })() : null) });
   for (const b of $('#sideTabs').children) b.onclick = () => { trade.setTab(b.dataset.tab); if (!document.body.classList.contains('watch-open')) toggleWatch(true); };
   $('#tradeBtn').onclick = () => { trade.setTab('trade'); toggleWatch(true); };
   $('#addWatch').onclick = () => { if (L.watch.some((w) => w.src === L.src && w.sym === L.sym) || L.src === 'csv') return toast('Already in the watchlist'); L.watch.push({ src: L.src, sym: L.sym, ...(/^DEX:/.test(L.sym) ? { name: dispSym() } : {}) }); saveLayout(); renderWatch(); toast(dispSym() + ' added'); };

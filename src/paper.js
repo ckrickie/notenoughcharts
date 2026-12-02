@@ -105,6 +105,27 @@ export class PaperBroker {
     this._snap(a);
     return order;
   }
+  // ---------------------------------------------------------------- orders executed elsewhere (pump.fun venue, …)
+  /** record an order that another venue executes; status 'submitted' (in flight, not cancelable) or 'rejected' */
+  addPending(accountId, o) {
+    const a = this.get(accountId);
+    const order = { id: rid('ord_'), symbol: o.symbol, side: o.side, qty: r6(o.qty || 0), filled: 0, type: o.type || 'market', tif: 'ioc', status: o.status || 'submitted', created: this.now(), venue: o.venue, note: o.note ? String(o.note).slice(0, 200) : undefined, ...(o.pump ? { pump: o.pump } : {}), ...(o.reason ? { reason: o.reason } : {}) };
+    if (order.status === 'submitted') a.orders.push(order); else this._remember(a, order);
+    this.dirty = true; this.onEvent({ type: 'order', account: a.id, order }); return order;
+  }
+  externalFill(accountId, orderId, { qty, price, ccy, time, feeBps, netFee = 0, extra }) {
+    const a = this.get(accountId), o = a.orders.find((x) => x.id === orderId); if (!o) return null;
+    o.qty = r6(qty); o.filled = 0;
+    return this._fill(a, o, price, { ccy, time: time ?? this.now(), last: price, bid: price, ask: price, feeBps, netFee, forceVenue: true, extra });
+  }
+  /** a venue order that did not fill; `cost` (account currency) is still charged, e.g. network fees of a failed tx */
+  externalFail(accountId, orderId, status, reason, cost = 0, extra) {
+    const a = this.get(accountId), o = a.orders.find((x) => x.id === orderId); if (!o) return null;
+    if (cost > 0) { a.cash = r2(a.cash - cost); a.fees = r2(a.fees + cost); o.cost = r2(cost); }
+    if (extra) o.result = extra;
+    this._close(a, o, status, reason); this._snap(a, true); return o;
+  }
+  order(accountId, orderId) { const a = this.get(accountId); return a.orders.find((x) => x.id === orderId) || (a.history || []).find((x) => x.id === orderId) || null; }
   cancel(accountId, orderId) {
     const a = this.get(accountId);
     const list = orderId === 'all' ? a.orders.filter((o) => o.status === 'open') : a.orders.filter((o) => o.id === orderId && o.status === 'open');
@@ -166,7 +187,7 @@ export class PaperBroker {
     const fx = this.fx(q.ccy, a.base), qty = o.qty - o.filled, signed = o.side === 'buy' ? qty : -qty;
     const notional = qty * px * fx, tax = notional * ((o.side === 'buy' ? q.taxBuy : q.taxSell) || 0);
     // venue fee (real exchange/pool fee carried by the quote) replaces the account's generic fee; DEX swaps also pay the network
-    const venue = q.feeBps != null && a.settings.venueFees !== false;
+    const venue = q.feeBps != null && (q.forceVenue || a.settings.venueFees !== false);
     const trading = venue ? notional * q.feeBps / 1e4 : Math.max(a.settings.minFee, notional * a.settings.feeBps / 1e4);
     const network = venue && q.netFee ? q.netFee * fx : 0;
     const fee = r2(trading + network + tax);
@@ -188,7 +209,7 @@ export class PaperBroker {
     realized = r2(realized); p.realized = r2(p.realized + realized); a.realized = r2(a.realized + realized);
     a.cash = r2(a.cash - signed * px * fx - fee); a.fees = r2(a.fees + fee);
     o.filled = o.qty; o.avgFill = px; o.status = 'filled'; o.filledAt = q.time;
-    const fill = { id: rid('fil_'), order: o.id, symbol: o.symbol, side: o.side, qty, price: px, fee, realized, fx: r6(fx), ccy: q.ccy, time: q.time, note: o.note, positionAfter: p.qty, ...(tax ? { tax: r2(tax) } : {}), ...(venue ? { costs: { venueFee: r2(trading), feeBps: q.feeBps, network: r2(network), tax: r2(tax), ...(o.impactBps ? { impactBps: o.impactBps } : {}) } } : o.impactBps ? { costs: { impactBps: o.impactBps } } : {}) };
+    const fill = { id: rid('fil_'), order: o.id, symbol: o.symbol, side: o.side, qty, price: px, fee, realized, fx: r6(fx), ccy: q.ccy, time: q.time, note: o.note, positionAfter: p.qty, ...(tax ? { tax: r2(tax) } : {}), ...(venue ? { costs: { venueFee: r2(trading), feeBps: q.feeBps, network: r2(network), tax: r2(tax), ...(o.impactBps ? { impactBps: o.impactBps } : {}), ...(q.extra || {}) } } : o.impactBps ? { costs: { impactBps: o.impactBps } } : {}) };
     a.fills.push(fill); if (a.fills.length > 5000) a.fills.splice(0, a.fills.length - 5000);
     if (p.qty === 0) delete a.positions[o.symbol];
     this._remember(a, o); a.orders = a.orders.filter((x) => x !== o);

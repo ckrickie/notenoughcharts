@@ -14,16 +14,21 @@ import { INDICATORS, BY_ID, run, defaults } from '../src/indicators.js';
 import { SIM_PRESETS } from '../src/sim.js';
 import { IbkrClient, ibkrTradingMode, isPaperAccount } from './ibkr.mjs';
 import { checkOrder, sanitizeLimits, IBKR_DEFAULT_LIMITS } from './risk.mjs';
+import { loadSecrets, makeOwnerCheck, shieldPool, shieldDexInfo, shieldSearch } from './guard.mjs';
+import { PumpVenue } from './pump.mjs';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (name, d) => { const i = process.argv.indexOf('--' + name); return i > 0 ? process.argv[i + 1] : process.env['NEC_' + name.toUpperCase()] ?? d; };
 
-export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = path.join(ROOT, 'data'), hub: hubOpt, ibkr: ibkrOpt, quiet = false } = {}) {
+export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = path.join(ROOT, 'data'), hub: hubOpt, ibkr: ibkrOpt, quiet = false, ownerKey, aliasSecret, pumpCfg = {}, pumpSeed } = {}) {
   const log = quiet ? () => {} : (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
   const ibkr = ibkrOpt !== undefined ? ibkrOpt : process.env.IBKR_GATEWAY ? new IbkrClient({ log }) : null;
-  const hub = hubOpt || new FeedHub({ tdKey: process.env.TWELVEDATA_KEY || '', finnhubKey: process.env.FINNHUB_KEY || '', alpacaKey: process.env.ALPACA_KEY_ID || '', alpacaSecret: process.env.ALPACA_SECRET_KEY || '', cgKey: process.env.COINGECKO_KEY || '', ibkr, mode: process.env.NEC_DATA_MODE || 'delayed', log });
+  const hub = hubOpt || new FeedHub({ tdKey: process.env.TWELVEDATA_KEY || '', finnhubKey: process.env.FINNHUB_KEY || '', alpacaKey: process.env.ALPACA_KEY_ID || '', alpacaSecret: process.env.ALPACA_SECRET_KEY || '', cgKey: process.env.COINGECKO_KEY || '', pumpKey: process.env.PUMPPORTAL_KEY || '', ibkr, mode: process.env.NEC_DATA_MODE || 'delayed', log });
   if (ibkr && !hub.ibkr) hub.ibkr = ibkr;
+  const secrets = loadSecrets(dataDir, { ownerKey: ownerKey || process.env.NEC_OWNER_KEY, aliasSecret }); if (!hub.aliasSecret) hub.aliasSecret = secrets.aliasSecret;
+  const isOwner = makeOwnerCheck(secrets.ownerKey);
+  let halted = null; // global kill: no orders, no new accounts until the owner resumes
   const ibCheck = setInterval(() => hub.checkIbkr(), 30000); ibCheck.unref?.(); await hub.checkIbkr();
   if (ibkr) log(`IBKR gateway ${hub.ib.authenticated ? 'connected' : hub.ib.reachable ? 'reachable, NOT logged in' : 'not reachable'} · trading: ${ibkrTradingMode().toUpperCase()}`);
   const clients = new Set();
@@ -37,7 +42,21 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   fs.mkdirSync(dataDir, { recursive: true });
   const stateFile = path.join(dataDir, 'paper-state.json');
   try { broker.load(JSON.parse(fs.readFileSync(stateFile, 'utf8'))); log(`loaded ${Object.keys(broker.accounts).length} account(s) from ${stateFile}`); } catch (e) { if (e.code !== 'ENOENT') log('could not read state:', e.message); }
-  const save = () => { if (!broker.dirty) return; broker.dirty = false; const tmp = stateFile + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(broker)); fs.renameSync(tmp, stateFile); };
+  const pumpFile = path.join(dataDir, 'pump-coins.json');
+  const heldPump = () => { const s = new Set(); for (const a of Object.values(broker.accounts)) for (const k of Object.keys(a.positions)) if (k.startsWith('PUMP:')) s.add(k); return s; };
+  const save = () => {
+    if (!broker.dirty) return; broker.dirty = false; const tmp = stateFile + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(broker)); fs.renameSync(tmp, stateFile);
+    if (hub._pump) { const held = heldPump(); if (held.size || fs.existsSync(pumpFile)) fs.writeFileSync(pumpFile, JSON.stringify(hub._pump.snapshot(held))); }
+  };
+  let venue = null;
+  const pumpVenue = () => {
+    if (venue) return venue;
+    const feed = hub.pumpFeed();
+    venue = new PumpVenue({ feed, broker, log, cfg: pumpCfg, ...(pumpSeed != null ? { seed: pumpSeed } : {}), solEur: () => { const r = hub.fx('SOL', 'EUR'); if (!(r > 0) || r === 1) throw new FeedError('SOL/EUR rate not loaded yet, try again in a few seconds', 503); return r; } });
+    hub.pumpView = { get delayMs() { return venue.cfg.viewDelayMs; }, netOf: (a) => venue.net(a) };
+    return venue;
+  };
+  if (heldPump().size) try { hub.pumpFeed().restore(JSON.parse(fs.readFileSync(pumpFile, 'utf8'))); pumpVenue(); } catch (e) { log('pump coins not restored:', e.message); }
   const saver = setInterval(save, 2000); saver.unref?.();
 
   // keep quotes flowing for every symbol with a position or open order
@@ -89,32 +108,38 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     return indexHtml;
   };
 
+  const owner = (fn) => (q, b, m, tok, ctx) => { if (!ctx.owner) throw new FeedError('owner key required — agents cannot do this', 403); return fn(q, b, m, tok, ctx); };
   const routes = [
-    ['GET', /^\/api\/health$/, () => ({ ok: true, name: 'NotEnoughCharts', version: VERSION, time: Date.now() / 1000, data: hub.modeInfo(), feeds: { binance: true, dex: 'GeckoTerminal (history) + DexScreener (quotes) + GoPlus (security)', stooq: true, alpaca: !!hub.alpacaKey, twelvedata: !!hub.tdKey, finnhub: !!hub.finnhubKey, ibkr: hub.ib, fx: hub.fxSource }, ibkrTrading: ibkrTradingMode(), accounts: Object.keys(broker.accounts).length, markets: hub.listMarkets().length })],
+    ['GET', /^\/api\/health$/, () => ({ ok: true, name: 'NotEnoughCharts', version: VERSION, time: Date.now() / 1000, data: hub.modeInfo(), feeds: { binance: true, dex: 'GeckoTerminal (history) + DexScreener (quotes) + GoPlus (security)', stooq: true, alpaca: !!hub.alpacaKey, twelvedata: !!hub.tdKey, finnhub: !!hub.finnhubKey, ibkr: hub.ib, fx: hub.fxSource }, ibkrTrading: ibkrTradingMode(), halted, pump: hub._pump ? hub._pump.status() : 'idle (starts on first use)', accounts: Object.keys(broker.accounts).length, markets: hub.listMarkets().length })],
     ['GET', /^\/api\/mode$/, () => hub.modeInfo()],
-    ['POST', /^\/api\/mode$/, (q, b) => hub.setMode(b.mode)],
+    ['POST', /^\/api\/mode$/, owner((q, b) => hub.setMode(b.mode))],
     ['GET', /^\/api\/ibkr$/, async () => { await hub.checkIbkr(); const out = { configured: !!ibkr, gateway: hub.ib, trading: ibkrTradingMode(), note: tradingNote() }; if (hub.ib.authenticated) try { out.accounts = (await ibkr.accounts()).accounts.map((a) => ({ id: a, paper: isPaperAccount(a) })); } catch (e) { out.error = e.message; } return out; }],
-    ['POST', /^\/api\/kill$/, async () => { const r = []; for (const a of Object.values(broker.accounts)) r.push(await kill(a, 'global kill switch')); log('GLOBAL KILL SWITCH'); return { killed: r.length, accounts: r }; }],
+    ['POST', /^\/api\/kill$/, async (q, b) => { halted = b.reason || 'global kill switch'; const r = []; for (const a of Object.values(broker.accounts)) r.push(await kill(a, 'global kill switch')); log('GLOBAL KILL SWITCH'); return { killed: r.length, accounts: r, halted: true }; }],
+    ['POST', /^\/api\/resume$/, owner(() => { halted = null; for (const a of Object.values(broker.accounts)) { delete a.killed; a.dayStart = null; } broker.dirty = true; log('global kill switch released by owner'); return { ok: true }; })],
+    ['GET', /^\/api\/whoami$/, (q, b, m, tok, ctx) => ({ owner: ctx.owner, halted, note: ctx.owner ? 'owner: full access, names visible' : 'agent: can trade its own account only; coin names hidden' })],
     ['GET', /^\/api\/symbols$/, () => ({ sims: Object.entries(SIM_PRESETS).map(([id, p]) => ({ id, name: p.name, ticksPerSec: p.tps, vol: p.vol })), examples: ['BTCUSDT', 'ETHUSDT', 'SIM:FAST', 'AAPL', 'VOW3.DE', 'BABA', '4751.JP'], intervals: Object.keys(IV_SEC), markets: hub.listMarkets() })],
-    ['GET', /^\/api\/search$/, async (q) => ({ results: await hub.search(q.get('q')) })],
+    ['GET', /^\/api\/search$/, async (q, b, m, tok, ctx) => { const r = await hub.search(q.get('q')); return { results: ctx.owner ? r : shieldSearch(r) }; }],
     ['GET', /^\/api\/resolve$/, (q) => { const r = hub.resolve(q.get('symbol')); return { ...r, ccy: hub.ccyOf(r) }; }],
     ['GET', /^\/api\/quote$/, async (q) => { const syms = String(q.get('symbol') || q.get('symbols') || '').split(',').filter(Boolean); if (!syms.length) throw new FeedError('symbol required'); const out = await Promise.all(syms.map(async (s) => { try { const t = await hub.waitQuote(s); return t ? { symbol: t.symbol, last: t.last, bid: t.bid, ask: t.ask, time: t.time, ccy: t.ccy, delayed: !!t.delayed, feed: t.feed || hub.feedOf(hub.resolve(t.symbol)), ...(t.canSell === false ? { canSell: false } : {}), ...(t.liquidity ? { liquidity: Math.round(t.liquidity), liquidityCcy: t.ccy, taxBuy: t.taxBuy, taxSell: t.taxSell } : {}), ...(t.feeBps != null ? { feeBps: t.feeBps, netFee: t.netFee, venue: t.venue } : {}) } : { symbol: hub.resolve(s).id, error: 'no quote yet' }; } catch (e) { return { symbol: s, error: e.message }; } })); return syms.length === 1 ? out[0] : { quotes: out }; }],
-    ['GET', /^\/api\/bars$/, async (q) => { const r = await hub.bars(q.get('symbol'), q.get('interval') || '1h', { limit: q.get('limit'), before: q.get('before') ? +q.get('before') : undefined }); return { symbol: r.id, ...(r.name ? { name: r.name } : {}), ccy: r.ccy, feed: r.feed, interval: q.get('interval') || '1h', bars: r.bars }; }],
+    ['GET', /^\/api\/bars$/, async (q, b, m, tok, ctx) => { const r = await hub.bars(q.get('symbol'), q.get('interval') || '1h', { limit: q.get('limit'), before: q.get('before') ? +q.get('before') : undefined }); return { symbol: r.id, ...(r.name && ctx.owner ? { name: r.name } : {}), ccy: r.ccy, feed: r.feed, interval: q.get('interval') || '1h', bars: r.bars }; }],
     ['GET', /^\/api\/indicators\/list$/, () => ({ indicators: INDICATORS.filter((d) => d.special !== 'vpvr').map((d) => ({ id: d.id, name: d.name, overlay: !!d.overlay, inputs: d.inputs.map((i) => `${i.k}=${i.d}`), outputs: d.outputs.map((o) => o.k) })) })],
     ['GET', /^\/api\/indicators$/, async (q) => indicatorsFor(q)],
-    ['POST', /^\/api\/accounts$/, async (q, b) => {
-      if (b.route === 'ibkr') return createIbkrAccount(b);
+    ['POST', /^\/api\/accounts$/, async (q, b, m, tok, ctx) => {
+      if (halted) throw new FeedError('global kill switch is on — no new accounts until the owner resumes', 423);
+      if (b.route === 'ibkr') { if (!ctx.owner) throw new FeedError('owner key required to create an IBKR-routed account', 403); return createIbkrAccount(b); }
+      if (b.limits && !ctx.owner) throw new FeedError('owner key required to set risk limits', 403);
       const a = broker.createAccount(b); a.route = 'sim'; a.limits = sanitizeLimits(b.limits || {}); log(`account created: ${a.name}`);
       return { ...broker.summary(a.id), limits: a.limits, token: a.token, note: 'Keep the token: it is required to trade this account.' };
     }],
-    ['POST', /^\/api\/accounts\/([^/]+)\/limits$/, (q, b, m, tok) => { const a = broker.auth(m[1], tok); a.limits = sanitizeLimits(b, a.limits || {}); broker.dirty = true; return { limits: a.limits }; }],
+    ['POST', /^\/api\/accounts\/([^/]+)\/limits$/, owner((q, b, m) => { const a = broker.get(m[1]); a.limits = sanitizeLimits(b, a.limits || {}); broker.dirty = true; return { limits: a.limits }; })],
     ['POST', /^\/api\/accounts\/([^/]+)\/kill$/, async (q, b, m, tok) => kill(broker.auth(m[1], tok), b.reason || 'manual')],
-    ['POST', /^\/api\/accounts\/([^/]+)\/unkill$/, (q, b, m, tok) => { const a = broker.auth(m[1], tok); delete a.killed; a.dayStart = null; broker.dirty = true; return { ok: true }; }],
+    ['POST', /^\/api\/accounts\/([^/]+)\/unkill$/, owner((q, b, m) => { const a = broker.get(m[1]); delete a.killed; a.dayStart = null; broker.dirty = true; return { ok: true }; })],
     ['GET', /^\/api\/accounts$/, () => ({ accounts: board() })],
     ['GET', /^\/api\/leaderboard$/, () => ({ leaderboard: board() })],
     ['GET', /^\/api\/accounts\/([^/]+)$/, (q, b, m) => summaryOf(broker.get(m[1]))],
-    ['DELETE', /^\/api\/accounts\/([^/]+)$/, (q, b, m, tok) => { broker.auth(m[1], tok); broker.deleteAccount(m[1]); return { ok: true }; }],
-    ['POST', /^\/api\/accounts\/([^/]+)\/reset$/, (q, b, m, tok) => { broker.auth(m[1], tok); return broker.reset(m[1], b.cash); }],
+    ['DELETE', /^\/api\/accounts\/([^/]+)$/, owner((q, b, m) => { broker.get(m[1]); broker.deleteAccount(m[1]); return { ok: true }; })],
+    ['POST', /^\/api\/accounts\/([^/]+)\/reset$/, owner((q, b, m) => { broker.get(m[1]); return broker.reset(m[1], b.cash); })],
+    ['GET', /^\/api\/accounts\/([^/]+)\/orders\/([^/]+)$/, (q, b, m) => { const o = broker.order(m[1], m[2]); if (!o) throw new FeedError('no order ' + m[2], 404); return o; }],
     ['GET', /^\/api\/accounts\/([^/]+)\/orders$/, async (q, b, m) => { const a = broker.get(m[1]); return { orders: a.route === 'ibkr' ? await ibkr.openOrders() : broker.orders(m[1], q.get('status') || 'open') }; }],
     ['GET', /^\/api\/accounts\/([^/]+)\/fills$/, async (q, b, m) => { const a = broker.get(m[1]); return { fills: a.route === 'ibkr' ? (await ibkr.trades()).map(ibFill) : broker.fills(m[1], Math.min(5000, +q.get('limit') || 50)) }; }],
     ['GET', /^\/api\/accounts\/([^/]+)\/equity$/, (q, b, m) => ({ equity: broker.equityCurve(m[1]) })],
@@ -129,11 +154,24 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
       return Array.isArray(b.orders) ? { orders: out } : out[0];
     }],
     ['DELETE', /^\/api\/accounts\/([^/]+)\/orders(?:\/([^/]+))?$/, async (q, b, m, tok) => { const a = broker.auth(m[1], tok); if (a.route === 'ibkr') return { canceled: await ibCancel(a, m[2] || 'all') }; return { canceled: broker.cancel(m[1], m[2] || 'all') }; }],
-    ['POST', /^\/api\/accounts\/([^/]+)\/close$/, async (q, b, m, tok) => { const a = broker.auth(m[1], tok); if (a.route === 'ibkr') return { orders: await ibClose(a, b.symbol) }; const sym = b.symbol ? hub.resolve(b.symbol).id : 'all'; return { orders: broker.closePosition(m[1], sym) }; }],
+    ['POST', /^\/api\/accounts\/([^/]+)\/close$/, async (q, b, m, tok) => {
+      const a = broker.auth(m[1], tok); if (a.route === 'ibkr') return { orders: await ibClose(a, b.symbol) };
+      const syms = b.symbol ? [hub.resolve(b.symbol).id] : Object.keys(a.positions), out = [];
+      for (const s of syms) { if (!a.positions[s]) continue; out.push(...(s.startsWith('PUMP:') ? [await routeOrder(a, { symbol: s, side: 'sell', pct: 100, note: 'close' })] : broker.closePosition(m[1], s))); }
+      return { orders: out };
+    }],
     ['GET', /^\/api\/markets$/, () => ({ markets: hub.listMarkets() })],
     ['GET', /^\/api\/memes$/, () => ({ note: 'Simulated meme coins on an AMM. Most rug. Fate stays hidden until it happens.', coins: hub.memes().list() })],
-    ['GET', /^\/api\/dex\/(trending|new|search)$/, async (q, b, m) => { const network = q.get('network') || 'solana'; return { network, source: 'GeckoTerminal / DexScreener (real on-chain pools, prices in USD)', pools: await hub.dexList(m[1], network, q.get('q')) }; }],
-    ['GET', /^\/api\/dex\/info$/, async (q) => hub.dexInfo(q.get('symbol') || q.get('id'))],
+    ['GET', /^\/api\/dex\/(trending|new|search)$/, async (q, b, m, tok, ctx) => { const network = q.get('network') || 'solana', pools = await hub.dexList(m[1], network, q.get('q')); return { network, source: 'GeckoTerminal / DexScreener (real on-chain pools, prices in USD)', ...(ctx.owner ? {} : { shielded: 'token names hidden from agents' }), pools: ctx.owner ? pools : pools.map(shieldPool) }; }],
+    ['GET', /^\/api\/dex\/info$/, async (q, b, m, tok, ctx) => { const d = await hub.dexInfo(q.get('symbol') || q.get('id')); return ctx.owner ? d : shieldDexInfo(d); }],
+    // ---- pump mode: real pump.fun launches, pump.fun execution, names hidden from agents
+    ['GET', /^\/api\/pump\/status$/, () => ({ ...hub.pumpFeed().status(), exec: pumpVenue().config() })],
+    ['GET', /^\/api\/pump\/config$/, () => pumpVenue().config()],
+    ['POST', /^\/api\/pump\/config$/, owner((q, b) => pumpVenue().config(b))],
+    ['GET', /^\/api\/pump\/feed$/, (q, b, m, tok, ctx) => { const v = pumpVenue(), f = hub.pumpFeed(); let solEur = null; try { solEur = v.solEur(); } catch (e) {}
+      const coins = f.list({ sort: q.get('sort') || 'new', limit: +q.get('limit') || 30, delayMs: v.cfg.viewDelayMs, reveal: ctx.owner, netOf: (a) => v.net(a), solEur });
+      return { note: `Real pump.fun coins, data ${v.cfg.viewDelayMs} ms delayed. Prices in SOL. ${ctx.owner ? '' : 'Names hidden (aliases only).'}`, source: f.status().source, coins, ...(coins.length ? {} : { hint: 'No launches seen yet — the feed only knows coins launched since it started. Try again in a minute.' }) }; }],
+    ['GET', /^\/api\/pump\/coin$/, (q, b, m, tok, ctx) => { const v = pumpVenue(), f = hub.pumpFeed(), sym = String(q.get('symbol') || '').toUpperCase(); let solEur = null; try { solEur = v.solEur(); } catch (e) {} f.watch(sym); return f.info(sym, { delayMs: v.cfg.viewDelayMs, reveal: ctx.owner, net: v.net(sym), solEur }); }],
     ['GET', /^\/api\/memes\/binance$/, async () => ({ note: 'Real meme coins on Binance spot: real order book spread, 0.10% taker fee.', coins: await hub.binanceMemes() })],
     ['GET', /^\/api\/memes\/(.+)$/, (q, b, m) => hub.market(hub.resolve(decodeURIComponent(m[1])).id).info()],
     ['POST', /^\/api\/markets\/(.+)$/, (q, b, m) => hub.control(decodeURIComponent(m[1]), b)],
@@ -156,6 +194,12 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     return { id: a.id, name: a.name, route: 'ibkr', ibAccount, paper: isPaperAccount(ibAccount), limits: a.limits, token: a.token };
   }
   async function routeOrder(a, o, quote) {
+    if (halted) return { status: 'rejected', reason: 'global kill switch is on: ' + halted, symbol: o.symbol };
+    if (o.symbol.startsWith('PUMP:')) {
+      if (a.route === 'ibkr') return { status: 'rejected', reason: 'pump coins are paper-only', symbol: o.symbol };
+      const eq = broker.summary(a.id, true).equity, side = String(o.side).toLowerCase();
+      return pumpVenue().submit(a, o, { check: (qty, px) => checkOrder(a, { symbol: o.symbol, side, qty }, { position: a.positions[o.symbol]?.qty || 0, price: px, fx: hub.fx('SOL', a.base), equity: eq }) });
+    }
     const sumLight = a.route === 'ibkr' ? null : broker.summary(a.id, true);
     const pos = a.route === 'ibkr' ? await ibPosition(a, o.symbol) : (a.positions[o.symbol]?.qty || 0);
     const px = quote ? (o.side === 'buy' ? quote.ask : quote.bid) : null, fx = quote ? hub.fx(quote.ccy, a.base) : 1;
@@ -220,7 +264,7 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
       for (const [m, re, fn] of routes) {
         if (req.method !== m) continue; const match = url.pathname.match(re); if (!match) continue;
         const body = m === 'POST' ? await readBody(req) : {};
-        const out = await fn(url.searchParams, body, match, tok);
+        const out = await fn(url.searchParams, body, match, tok, { owner: isOwner(req, url) });
         return json(res, 200, out);
       }
       json(res, 404, { error: 'not found', see: '/api/help' });
@@ -242,9 +286,10 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   await new Promise((resolve) => server.listen(port, host, resolve));
   const addr = server.address();
   log(`NotEnoughCharts ${VERSION} → http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}  (data: ${dataDir})`);
+  log(`owner key: ${secrets.ownerKey}  (paste into Settings → Owner key; never give it to an agent)`);
   if (host !== '127.0.0.1' && host !== 'localhost') log('warning: listening beyond localhost. Anyone on your network can read accounts; trading still needs the account token.');
   const close = async () => { save(); clearInterval(saver); clearInterval(ibCheck); clearInterval(flush); clearInterval(hb); clearInterval(fxTimer); hub.close(); for (const c of clients) c.res.end(); await new Promise((r) => server.close(r)); };
-  return { server, hub, broker, port: addr.port, close, save };
+  return { server, hub, broker, port: addr.port, close, save, ownerKey: secrets.ownerKey, pumpVenue };
 }
 
 function parseSpec(spec) {

@@ -26,8 +26,14 @@ const HELP = `nec — NotEnoughCharts paper trading (no real money)
   nec dex trending|new [network]       real DEX pools right now (default solana; eth, base, bsc, …)
   nec dex search TEXT [--network N]    find a pool → id DEX:<network>:<pool>
   nec dex info DEX:…                   price, liquidity, swap fee, network fee, honeypot/tax flags, round-trip cost
+  nec pump feed [new|hot|graduating|mcap]   REAL pump.fun launches (names hidden, aliases PUMP:XXXXXX)
+  nec pump info PUMP:X                 curve %, mcap, dev buy, activity, fee
+  nec pump buy PUMP:X 0.1 [--slip 10] [--prio 0.0005] [--protect]   spend 0.1 SOL (or "€5"); waits for the tx result
+  nec pump sell PUMP:X 50%|all|TOKENS [--slip 10] [--prio …]
+  nec pump config | status             execution model (latency, fees, sandwich odds)
   nec limits [--max-order 500] [--max-position 2000] [--max-daily-loss 3] [--max-orders-per-min 10] [--symbols A,B]
-  nec kill [--all] | unkill            stop an account (or every account) from opening new positions
+  nec kill [--all] | unkill            stop an account (or every account); unkill/limits/reset need the owner key
+  nec whoami                           agent or owner?   Owner commands read NEC_OWNER_KEY from the environment
   nec mode [delayed|live]              data mode (live is locked until IBKR is connected)
   nec ibkr                             Interactive Brokers gateway + trading lock status
   nec replay SYM [interval] [--speed BARS_PER_SEC] [--bars N]
@@ -58,7 +64,7 @@ function die(msg) { console.error('error: ' + msg); process.exit(1); }
 
 async function api(method, p, body, auth) {
   let res;
-  try { res = await fetch(BASE + p, { method, headers: { 'content-type': 'application/json', ...(auth ? { authorization: 'Bearer ' + auth } : {}) }, body: body ? JSON.stringify(body) : undefined }); }
+  try { res = await fetch(BASE + p, { method, headers: { 'content-type': 'application/json', ...(auth ? { authorization: 'Bearer ' + auth } : {}), ...(process.env.NEC_OWNER_KEY ? { 'x-nec-owner': process.env.NEC_OWNER_KEY } : {}) }, body: body ? JSON.stringify(body) : undefined }); }
   catch (e) { die(`cannot reach ${BASE} — is the server running? (node server/server.mjs)`); }
   const j = await res.json().catch(() => ({ error: 'bad response ' + res.status }));
   if (!res.ok) die(j.error || res.status);
@@ -179,6 +185,35 @@ switch (cmd) {
     const b = {}; for (const [f, k] of Object.entries(map)) if (flags[f] != null) b[k] = flags[f] === 'off' ? null : flags[f];
     if (!Object.keys(b).length) { const s = await api('GET', '/api/accounts/' + a.id); out(s, 'limits: ' + JSON.stringify(s.limits || {}) + (s.killed ? '  KILLED: ' + s.killed : '')); break; }
     const j = await api('POST', `/api/accounts/${a.id}/limits`, b, a.token); out(j, 'limits: ' + JSON.stringify(j.limits)); break;
+  }
+  case 'whoami': { const j = await api('GET', '/api/whoami'); out(j, `${j.owner ? 'OWNER' : 'agent'} · ${j.note}${j.halted ? ' · GLOBAL KILL: ' + j.halted : ''}`); break; }
+  case 'resume': { const j = await api('POST', '/api/resume', {}); out(j, 'global kill switch released'); break; }
+  case 'pump': {
+    const sub = pos[1], sol = (x) => x == null ? '—' : n(x, x >= 10 ? 1 : 3) + ' SOL';
+    const age = (s) => s < 120 ? s + 's' : s < 7200 ? Math.round(s / 60) + 'm' : Math.round(s / 3600) + 'h';
+    const row = (c) => `${c.symbol}${c.name ? ' ' + JSON.stringify(c.name).slice(0, 30) : ''}  ${c.status === 'curve' ? 'curve ' + n(c.curvePct, 1) + '%' : c.status}  mcap ${sol(c.mcapSol)}${c.mcapEUR != null ? ' (' + n(c.mcapEUR, 0) + ' €)' : ''}  age ${age(c.ageSec)}  dev ${n(c.devBuyPct, 1)}%${c.devSoldPct ? ' (sold ' + c.devSoldPct + '%)' : ''}  ath ${pct(c.fromAthPct)}${c.dex ? `  5m b/s ${c.dex.buysM5 ?? '—'}/${c.dex.sellsM5 ?? '—'}  1h vol ${sol(c.dex.volH1Sol)}` : ''}${c.trades ? `  trades ${c.trades.count} (${c.trades.traders} wallets)` : ''}  data ${c.dataAgeSec}s old`;
+    if (!sub || sub === 'feed') { const j = await api('GET', `/api/pump/feed?sort=${pos[2] || flags.sort || 'new'}&limit=${flags.limit || 20}`); out(j, [j.note, ...j.coins.map(row), j.hint || ''].filter(Boolean).join('\n')); break; }
+    if (sub === 'info') { const j = await api('GET', '/api/pump/coin?symbol=' + (pos[2] || die('usage: nec pump info PUMP:XXXXXX'))); out(j, row(j) + `\n  price ${j.priceSol} SOL · curve holds ${sol(j.curveSol ?? j.poolSol)} · fee ${j.feePct}% per side`); break; }
+    if (sub === 'status') { const j = await api('GET', '/api/pump/status'); out(j, `${j.source} · websocket ${j.websocket} · ${j.coins} coins tracked\nexec: view delay ${j.exec.viewDelayMs} ms · latency ~${j.exec.latencyMedianMs} ms · default slippage ${j.exec.slippagePct}% · priority ${j.exec.priorityFeeSol} SOL · sandwich odds ${j.exec.sandwichRate}`); break; }
+    if (sub === 'config') {
+      const kv = Object.fromEntries(pos.slice(2).map((x) => x.split('=')).filter((x) => x.length === 2).map(([k, v]) => [k, +v]));
+      const j = Object.keys(kv).length ? await api('POST', '/api/pump/config', kv) : await api('GET', '/api/pump/config'); out(j, Object.entries(j).map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`).join('\n')); break;
+    }
+    if (sub === 'buy' || sub === 'sell') {
+      const a = me(), sym = pos[2], amt = String(pos[3] || (sub === 'sell' ? 'all' : '')); if (!sym || !amt) die(`usage: nec pump ${sub} PUMP:XXXXXX ${sub === 'buy' ? '0.1 (SOL) | €5' : '50% | all | TOKENS'}`);
+      const b = { symbol: sym, side: sub, note: flags.note, slippagePct: flags.slip != null ? +flags.slip : undefined, priorityFeeSol: flags.prio != null ? +flags.prio : undefined, protect: !!flags.protect };
+      const eur = amt.match(/^€(.+)$|^(.+?)(€|eur)$/i);
+      if (sub === 'buy') { if (eur) b.notional = +(eur[1] || eur[2]); else b.sol = +amt.replace(/sol$/i, ''); }
+      else if (amt === 'all') b.pct = 100; else if (amt.endsWith('%')) b.pct = +amt.slice(0, -1); else b.qty = +amt;
+      let o = await api('POST', `/api/accounts/${a.id}/orders`, b, a.token);
+      if (o.status === 'rejected') { out(o, `REJECTED: ${o.reason}`); break; }
+      if (!flags.json) console.log(`sent ${sub} ${sym} · ${o.pump?.maxSolCost != null ? 'max ' + sol(o.pump.maxSolCost) : 'min ' + sol(o.pump?.minSolOutput)} · data was ${o.pump?.viewAgeSec}s old · waiting for it to land…`);
+      for (let i = 0; i < 120 && o.status === 'submitted'; i++) { await new Promise((r) => setTimeout(r, 250)); o = await api('GET', `/api/accounts/${a.id}/orders/${o.id}`); }
+      if (o.status === 'filled') { const f = (await api('GET', `/api/accounts/${a.id}/fills?limit=5`)).fills.find((x) => x.order === o.id); out({ order: o, fill: f }, `FILLED ${f.side} ${n(f.qty, 0)} tokens for ${sol(f.costs.sol)} (avg ${(+f.price).toPrecision(4)} SOL) · fees ${n(f.fee)} € · landed after ${f.costs.latencyMs} ms${f.costs.sandwichSol ? ` · SANDWICHED: lost ${sol(f.costs.sandwichSol)}` : ''}`); }
+      else out(o, `${o.status.toUpperCase()}: ${o.reason}${o.cost ? ` · paid ${n(o.cost)} € in network fees anyway` : ''}`);
+      break;
+    }
+    die('usage: nec pump feed|info|buy|sell|config|status');
   }
   case 'kill': { if (flags.all) { const j = await api('POST', '/api/kill', {}); out(j, `kill switch on for ${j.killed} account(s)`); } else { const a = me(); const j = await api('POST', `/api/accounts/${a.id}/kill`, { reason: flags.reason || 'manual (cli)' }, a.token); out(j, `kill switch on for ${j.account}; ${j.canceled} orders canceled`); } break; }
   case 'unkill': { const a = me(); const j = await api('POST', `/api/accounts/${a.id}/unkill`, {}, a.token); out(j, 'kill switch released'); break; }

@@ -196,9 +196,11 @@ const sim = {
 
 // ---- NotEnoughCharts server (when the page is served by `node server/server.mjs`)
 export const SERVER = typeof window !== 'undefined' && window.NEC_SERVER ? window.NEC_SERVER : null;
+/** owner key (Settings): unlocks admin actions and coin names. Lives only in this browser. */
+export const ownerKey = { get: () => { try { return localStorage.getItem('nec_owner') || ''; } catch (e) { return ''; } }, set: (k) => { try { k ? localStorage.setItem('nec_owner', k) : localStorage.removeItem('nec_owner'); } catch (e) {} } };
 export async function api(method, path, body, token) {
-  let r;
-  try { r = await fetch(SERVER + path, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) }, body: body ? JSON.stringify(body) : undefined }); }
+  let r; const own = ownerKey.get();
+  try { r = await fetch(SERVER + path, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}), ...(own ? { 'x-nec-owner': own } : {}) }, body: body ? JSON.stringify(body) : undefined }); }
   catch (e) { throw new NetworkBlocked('Server not reachable.'); }
   const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j;
 }
