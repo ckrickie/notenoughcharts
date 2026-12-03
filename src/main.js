@@ -470,7 +470,7 @@ async function refreshTD() {
 // Tick providers (server, simulator): build bars locally, render at most once per frame.
 let tickDirty = null;
 function onLiveTick(t) {
-  if (!S.builder || !S.bars.length) return;
+  if (!S.builder || !S.bars.length || !(t?.last > 0)) return; // a tick without a price must never become a bar
   S.lastQuote = t; trade?.onQuote({ ...t, symbol: L.sym }); book?.onTick({ ...t, symbol: L.sym });
   const prevN = S.bars.length, { isNew } = S.builder.add(t.time, t.last, t.size || 0);
   let gap = false;
@@ -526,7 +526,7 @@ function renderHeader() {
   const last = b[n - 1], prev = b[n - 2] || last, ch = last.close - prev.close, pct = (ch / prev.close) * 100;
   $('#symBtn').innerHTML = `<b>${esc(dispSym())}</b>`;
   const feed = S.meta.feed || ({ bn: 'live', dx: 'live', td: 'live', sim: 'simulated', demo: 'eod', csv: 'eod' }[L.src]) || '';
-  $('#lastPx').innerHTML = (feed ? `<span class="feed feed-${feed}" title="${{ live: 'Real-time prices', delayed: 'Prices delayed ~15 minutes (free data)', simulated: 'Simulated market', eod: 'End-of-day / static data' }[feed] || ''}">${{ live: 'LIVE', delayed: 'DELAYED', simulated: 'SIM', eod: 'EOD' }[feed] || feed}</span> ` : '') + `<span>${fmt(last.close)}</span> <span class="${ch >= 0 ? 'up' : 'down'}">${ch >= 0 ? '+' : ''}${fmt(ch)} (${ch >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
+  $('#lastPx').innerHTML = (feed ? `<span class="feed feed-${feed}" title="${{ live: 'Real-time prices', delayed: 'Prices delayed ~15 minutes (free data)', simulated: 'Simulated market', eod: 'End-of-day / static data', iex: 'Real-time, but IEX only (~2-3 % of volume, IEX spread)', replay: 'Tick replay of a past session: every trade and quote, point in time' }[feed] || ''}">${{ live: 'LIVE', delayed: 'DELAYED', simulated: 'SIM', eod: 'EOD', iex: 'LIVE·IEX', replay: 'REPLAY' }[feed] || feed}</span> ` : '') + `<span>${fmt(last.close)}</span> <span class="${ch >= 0 ? 'up' : 'down'}">${ch >= 0 ? '+' : ''}${fmt(ch)} (${ch >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
   document.title = `${dispSym()} ${fmt(last.close)} · NotEnoughCharts`;
 }
 
@@ -702,15 +702,31 @@ async function renderSimCtl() {
   if (!isSimSym() || !PROVIDERS[L.src].control) { el.style.display = 'none'; return; }
   el.style.display = ''; el.innerHTML = '';
   const P = PROVIDERS[L.src]; let info = null; try { info = await P.info(L.sym); } catch (e) {}
-  const replay = /^REPLAY:/.test(L.sym), speeds = replay ? [1, 10, 50, 200] : [1, 10, 60, 600];
+  const tick = info?.kind === 'tick', replay = /^REPLAY:/.test(L.sym) && !tick, speeds = tick ? [1, 5, 30, 300] : replay ? [1, 10, 50, 200] : [1, 10, 60, 600];
+  if (tick) el.append(h('span', { class: 'small', title: `${info.underlying} ${info.date} ${info.window}` }, `🗽 ${info.nyTime} NY`));
   if (/^MEME:/.test(L.sym) && info) S.memeInfo = info;
   const set = async (o) => { try { await P.control(L.sym, o); renderSimCtl(); } catch (e) { toast(e.message); } };
   el.append(h('span', { class: 'muted small' }, replay ? 'Replay' : 'Speed'));
+  if (tick) { clearTimeout(S.tickClock); S.tickClock = setTimeout(renderSimCtl, info.paused ? 3000 : 1000); }
   for (const sp of speeds) el.append(h('button', { class: 'iv' + (info && Math.round(info.speed) === sp ? ' on' : ''), title: replay ? sp + ' bars per second' : sp + '× real time', onclick: () => set({ speed: sp }) }, sp + (replay ? '/s' : '×')));
   el.append(h('button', { class: 'iv', title: info?.paused ? 'Resume' : 'Pause', onclick: () => set({ paused: !info?.paused }) }, info?.paused ? '▶' : '⏸'));
 }
 
 // ------------------------------------------------------------------ modals
+/** quant replay: a past US session, tick by tick, point in time (server mode, Alpaca keys) */
+async function openTickReplay() {
+  let st = {}; try { st = await api('GET', '/api/quant/status'); } catch (e) {}
+  const f = (label, el) => h('label', {}, h('span', {}, label), el);
+  const sym = h('input', { value: /^(ALP|STOOQ|TD|FH|IB):/.test(L.sym) ? L.sym.split(':')[1].replace(/\.US$/, '') : 'AAPL' }), date = h('input', { type: 'date', value: st.defaultDate || '' });
+  const from = h('input', { value: '09:25' }), to = h('input', { value: '10:30' }), lat = h('input', { type: 'number', value: 150 }), msg = h('p', { class: 'muted small' }, st.alpaca === 'keys set' ? 'Downloads every trade and NBBO quote once (can take a minute for busy stocks), then it is cached.' : '⚠ ' + (st.alpaca || 'server not reachable'));
+  const go = h('button', { class: 'btn primary', onclick: async () => { go.disabled = true; msg.textContent = 'Loading ticks…';
+    try { const r = await api('POST', '/api/quant/replay', { symbol: sym.value.trim(), date: date.value, from: from.value, to: to.value, latencyMs: +lat.value, speed: 1, paused: true });
+      close(); toast(`${r.events.trades.toLocaleString()} trades + ${r.events.quotes.toLocaleString()} quotes loaded — press ▶`); load('nec', r.id, '5s'); }
+    catch (e) { msg.textContent = '⚠ ' + e.message; go.disabled = false; } } }, 'Load replay');
+  const close = modal('Replay a past US session', h('div', { class: 'form' },
+    h('p', { class: 'muted small' }, 'Every trade and best bid/ask of the consolidated tape (Alpaca SIP), played back in time order. You only ever see what existed at the replay clock. Orders arrive after your latency, fill against the quote of that moment, wait in the queue as limit orders, and pay IBKR + SEC/FINRA fees of that date.'),
+    f('Symbol', sym), f('Date', date), f('From (New York)', from), f('To (New York)', to), f('Latency ms', lat), msg, go));
+}
 function modal(title, body, { wide = false, onClose } = {}) {
   const close = () => { wrap.remove(); onClose?.(); document.removeEventListener('keydown', key); };
   const key = (e) => { if (e.key === 'Escape') close(); };
@@ -956,6 +972,7 @@ function boot() {
     eurOf: (x, c) => (c === 'EUR' ? x : /^(USD|USDT|USDC|FDUSD)$/.test(c) ? x * usdEurSync() : null),
     prefill: (o) => { trade.prefill(o); toggleWatch(true); toast(`${o.side === 'buy' ? 'Buy' : 'Sell'} limit @ ${o.price} — set the size and send`); }, myOrders: (sym) => trade.myOrders(sym) });
   $('#bookBtn').onclick = () => book.toggle(); book.init();
+  if (SERVER) { $('#replayBtn').style.display = ''; $('#replayBtn').onclick = openTickReplay; }
   if (L.src === 'csv') { L.src = 'demo'; L.sym = 'AAPL'; L.iv = '1d'; }
   if (SERVER) { const map = (w) => w.src === 'bn' ? { src: 'nec', sym: 'BINANCE:' + w.sym } : w.src === 'td' ? { src: 'nec', sym: 'TD:' + w.sym } : w.src === 'sim' || w.src === 'dx' ? { ...w, src: 'nec' } : w; Object.assign(L, map(L)); L.watch = L.watch.map(map); }
   load();

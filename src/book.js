@@ -31,7 +31,7 @@ const tickOptions = (p) => { if (!(p > 0)) return [0]; const e = Math.floor(Math
 export function createBook({ h, fmt, getL, getS, lastQuote, api, server, dexClient, eurOf, prefill, myOrders, toast }) {
   const el = document.getElementById('book'); if (!el) return { onSymbol() {}, onTick() {} };
   const st = { gen: 0, open: false, key: '', stop: null, kind: '', note: '', bids: [], asks: [], mid: null, tape: [], group: 0, rows: 12, dirty: false, ccy: '', unit: '', totalLabel: 'Total', ammMode: false, err: '' };
-  const fmtQ = (x) => x == null ? '' : x >= 1e9 ? fmt(x / 1e9, 2) + 'B' : x >= 1e6 ? fmt(x / 1e6, 2) + 'M' : x >= 1e4 ? fmt(x / 1e3, 1) + 'k' : x >= 1 ? fmt(x, x >= 100 ? 0 : 2) : String(+x.toPrecision(3));
+  const fmtQ = (x) => x == null ? '' : Number.isInteger(x) && x < 1e4 ? String(x) : x >= 1e9 ? fmt(x / 1e9, 2) + 'B' : x >= 1e6 ? fmt(x / 1e6, 2) + 'M' : x >= 1e4 ? fmt(x / 1e3, 1) + 'k' : x >= 1 ? fmt(x, x >= 100 ? 0 : 2) : String(+x.toPrecision(3));
   const fmtP = (p) => !(p > 0) ? '—' : p >= 1000 ? fmt(p, 2) : p >= 1 ? fmt(p, 4) : String(+p.toPrecision(5));
   const fmtEur = (x) => x == null ? '' : x >= 1e6 ? fmt(x / 1e6, 2) + 'M €' : x >= 1e3 ? fmt(x / 1e3, 1) + 'k €' : fmt(x, x >= 10 ? 0 : 2) + ' €';
 
@@ -73,7 +73,7 @@ export function createBook({ h, fmt, getL, getS, lastQuote, api, server, dexClie
     imbEl.firstChild.style.width = (sh * 100).toFixed(1) + '%'; imbEl.lastChild.textContent = st.ammMode ? 'symmetric pool depth (AMM)' : `bids ${(sh * 100).toFixed(0)}% · asks ${((1 - sh) * 100).toFixed(0)}% of size shown`;
     noteEl.textContent = st.err || st.note;
     if (st.tapeDirty) { st.tapeDirty = false; const big = median(st.tape.map((t) => t.q * t.p)) * 5; tapeEl.innerHTML = '';
-      for (const t of st.tape.slice(0, 60)) tapeEl.append(h('div', { class: 'bk-tr ' + (t.side === 'buy' ? 'up' : 'down') + (t.q * t.p > big && big > 0 ? ' big' : '') }, h('span', {}, fmtP(t.p)), h('span', {}, fmtQ(t.q)), h('span', { class: 'muted' }, new Date(t.t * 1000).toTimeString().slice(0, 8))));
+      for (const t of st.tape.slice(0, 60)) tapeEl.append(h('div', { class: 'bk-tr ' + (t.side === 'buy' ? 'up' : 'down') + (t.q * t.p > big && big > 0 ? ' big' : '') }, h('span', {}, fmtP(t.p)), h('span', {}, fmtQ(t.q)), h('span', { class: 'muted', title: st.nyClock ? 'New York time' : '' }, st.nyClock ? new Date(t.t * 1000).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: false }) : new Date(t.t * 1000).toTimeString().slice(0, 8))));
       if (!st.tape.length) tapeEl.append(h('div', { class: 'muted small' }, st.tapeNote || 'no trades yet')); }
     if (st.dirty) raf = requestAnimationFrame(paint);
   }
@@ -118,16 +118,19 @@ export function createBook({ h, fmt, getL, getS, lastQuote, api, server, dexClie
     return () => clearInterval(t);
   }
   function quoteOnly(sym, src) {
-    st.kind = /^(SIM|REPLAY):/.test(sym) ? 'simulated · top of book' : 'top of book';
-    st.note = /^(SIM|REPLAY):/.test(sym) ? 'Simulated market: only best bid/ask exist.' : 'Free stock data has no depth. A real order book needs IBKR plus a Level 2 market data subscription.';
-    st.tapeNote = 'trades appear as they print';
-    const t = every(250, () => { const q = lastQuote(); if (!q) return;
+    const tick = /^REPLAY:.*T$/.test(sym);
+    st.kind = tick ? 'replay · NBBO' : /^(SIM|REPLAY):/.test(sym) ? 'simulated · top of book' : 'top of book';
+    st.note = tick ? 'Consolidated best bid/ask with displayed sizes, as it was at the replay clock. Deeper levels are not in the free data: big orders fill against later quotes.' : /^(SIM|REPLAY):/.test(sym) ? 'Simulated market: only best bid/ask exist.' : 'Free stock data has no depth. A real order book needs IBKR plus a Level 2 market data subscription.';
+    st.tapeNote = 'trades appear as they print'; st.nyClock = tick;
+    // tick replays: the real individual prints from the replay tape (New York time), not chart volume per update
+    const t2 = tick ? every(300, async () => { try { const j = await api('GET', `/api/quant/tape?symbol=${encodeURIComponent(sym)}&n=60`); if (j.quote) { st.asks = [[j.quote.ask, j.quote.askSize]]; st.bids = [[j.quote.bid, j.quote.bidSize]]; st.mid = null; } st.tape = j.trades.map((x) => ({ p: x.p, q: x.q, t: x.t, side: x.p >= (st.asks[0]?.[0] ?? Infinity) ? 'buy' : x.p <= (st.bids[0]?.[0] ?? 0) ? 'sell' : st.lastTapeSide || 'buy' })); st.tapeDirty = true; st.last = j.trades[0]?.p ?? st.last; kick(); } catch (e) {} }) : null;
+    const t = every(250, () => { const q = lastQuote(); if (!q || tick) return;
       if (q.liquidity > 0 && /^MEME:/.test(sym)) return ammBook({ Q: q.liquidity, B: q.liquidity / q.last, fee: 0.01, ccy: q.ccy || 'EUR', kind: 'meme sim · AMM depth', note: 'Simulated AMM pool. Taxes come on top of the fee.' });
-      st.asks = q.ask ? [[q.ask, q.askSize ?? null]] : []; st.bids = q.bid ? [[q.bid, q.bidSize ?? null]] : []; st.mid = null; st.last = q.last; kick(); });
-    return () => clearInterval(t);
+      st.asks = q.ask ? [[q.ask, q.askSize ?? null]] : []; st.bids = q.bid ? [[q.bid, q.bidSize ?? null]] : []; st.mid = null; if (!tick) st.last = q.last; kick(); });
+    return () => { clearInterval(t); clearInterval(t2); };
   }
   function start() {
-    const L = getL(), sym = L.sym, src = L.src; st.gen++; st.best = null; st.bids = []; st.asks = []; st.tape = []; st.tapeDirty = true; st.err = ''; st.ammMode = false; st.mid = null; st.last = null; st.tapeNote = ''; st.totalLabel = 'Total';
+    const L = getL(), sym = L.sym, src = L.src; st.gen++; st.nyClock = false; st.best = null; st.bids = []; st.asks = []; st.tape = []; st.tapeDirty = true; st.err = ''; st.ammMode = false; st.mid = null; st.last = null; st.tapeNote = ''; st.totalLabel = 'Total';
     build();
     const bn = src === 'bn' ? sym : /^BINANCE:/.test(sym) ? sym.slice(8) : null;
     st.stop = bn ? binance(bn) : /^DEX:/.test(sym) ? dex(sym) : /^PUMP:/.test(sym) && server ? pump(sym) : quoteOnly(sym, src);
@@ -145,7 +148,7 @@ export function createBook({ h, fmt, getL, getS, lastQuote, api, server, dexClie
     toggle, get open() { return st.open; },
     onSymbol() { const L = getL(), k = L.src + '|' + L.sym; if (k === st.key) return; st.key = k; if (st.open) { st.group = 0; restart(); } },
     /** ticks from the chart's own feed (non-Binance symbols): show them on the tape */
-    onTick(q) { if (!st.open || !q || /^BINANCE:/.test(q.symbol) || getL().src === 'bn' || /^DEX:/.test(q.symbol)) return; if (q.size > 0) addTrades([{ p: q.last, q: q.size, t: q.time, side: q.last >= (q.ask ?? q.last) ? 'buy' : 'sell' }]); },
+    onTick(q) { if (!st.open || !q || /^BINANCE:/.test(q.symbol) || /^REPLAY:.*T$/.test(q.symbol) || getL().src === 'bn' || /^DEX:/.test(q.symbol)) return; if (q.size > 0) addTrades([{ p: q.last, q: q.size, t: q.time, side: q.last >= (q.ask ?? q.last) ? 'buy' : 'sell' }]); },
     init() { let on = false; try { on = localStorage.getItem('nec_book') === '1'; } catch (e) {} if (on) toggle(true); },
   };
 }

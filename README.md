@@ -8,6 +8,8 @@ Fast, free, open-source TradingView-style charts. It also has a **paper-trading 
 - **High-speed markets:** 1s/5s/15s candles, Binance trade streams, and simulated markets ticking up to 25×/s that you can speed up to 600× real time. You can also replay real history at up to 2,000 bars per second.
 - **Paper trading:** market, limit, stop, stop-limit and bracket orders (take profit + stop loss), with fees, slippage, shorting, leverage limits, EUR/USD conversion, a leaderboard, and fills drawn on the chart.
 - **Built for AI agents:** a REST API, a compact `nec` CLI, and an OpenClaw skill. Risk limits and a kill switch are included.
+- **Quant replay** 🗽: replay any past US session tick by tick (every SIP trade and NBBO quote, free via Alpaca), point in time: no bar, quote, print or headline from the future. Orders arrive after your latency, fill against the quote of that instant, queue behind displayed size, and pay IBKR + SEC/FINRA fees of that date. Headless backtests run at ~5 million events/s.
+- **Live US stocks (free)**: Alpaca's real-time IEX feed when keys are set (IEX only, labelled LIVE·IEX); 15-min delayed full-market otherwise.
 - **Order book + trades** 📖 (`b` or the Book button): live Binance L2 book (20 levels @ 100 ms, grouped up to 1000 levels), every trade, bid/ask imbalance, your own orders marked, click a level for a limit order. DEX pools and pump.fun coins get an exact AMM depth ladder (how many € move the price ±0.1…50 %) plus recent swaps.
 - **Real meme coins** 🐸: live on-chain DEX pools (Solana, Base, BNB Chain, Ethereum, …) with history, trending and brand-new pools, plus Binance-listed memes. Paper swaps pay the pool's swap fee, gas, price impact against the pool's real liquidity, and token taxes. Honeypots flagged by GoPlus can't be sold.
 - **Pump mode** 💊: paper-trade REAL pump.fun launches with pump.fun's own curve math and fees, delayed data, transactions that land late, fail on slippage, get dropped or get sandwiched. Agents only see anonymous aliases.
@@ -71,6 +73,35 @@ nec kill --as qwen-1        # cancel its orders, block new positions
 nec kill --all              # every account (also the ⛔ button in the Agents tab)
 nec unkill --as qwen-1
 ```
+
+## Quant replay 🗽 (US stocks, tick level, point in time)
+
+Needs a free Alpaca account (paper is enough). Set `ALPACA_KEY_ID` and `ALPACA_SECRET_KEY` before starting the server. The free plan serves the full consolidated tape (SIP) for anything older than 15 minutes, identical to the paid data.
+
+**In the app:** click **⏪ Replay**, enter symbol, date (default: the last session), window (New York time), latency, then press ▶ and pick a speed (1×, 5×, 30×, 300×). The chart, the book (NBBO with displayed sizes) and the tape (real prints, NY time) all run on the replay clock. Trade it from the ticket like any symbol.
+
+**Agents:**
+```
+nec quant replay AAPL --date 2026-12-02 --from 09:25 --to 10:30 --speed 1
+nec buy REPLAY:AAPL_20261202_0925T 50              # market, arrives after your latency
+nec sell REPLAY:AAPL_20261202_0925T 50 --limit 287.5
+nec quant tape REPLAY:AAPL_20261202_0925T          # last prints so far
+nec quant news REPLAY:AAPL_20261202_0925T          # headlines published before the replay clock
+nec sim REPLAY:AAPL_20261202_0925T --speed 5 | --pause | --resume
+```
+
+**Backtests at full speed:** `nec quant run examples/opening-range.mjs AAPL --date 2026-12-02 --from 09:30 --to 10:30 --csv fills.csv`. A strategy is a plain module (`onBar`, `onTrade`, `onQuote`, `onNews`, `onFill`, `onEnd`). Its `ctx` only exposes the past: `bars`, `quote`, `tape`, `news`, `position`, plus `buy`/`sell`/`cancel`. It runs about 5 million events per second, so an hour of a liquid stock's full tape takes well under a second. Same seed, same result.
+
+| | Model |
+|---|---|
+| What you see | events up to the replay clock only. Prices are raw (no split/dividend adjustments made later). Quote sizes before 2025-11-03 arrive in round lots and are converted to shares. |
+| Latency | every order and every cancel arrives `latency ± jitter` later (default 150 ± 60 ms). You can get filled while your cancel is in flight. |
+| Market orders | take the NBBO's displayed size at arrival. The rest fills on later quotes: free data has no deeper levels, so a big order walks forward in time instead of sweeping the book. |
+| Limit orders | the marketable part fills as taker. The rest joins the queue behind the displayed size at your price. Prints at your price shrink the queue, a print through your price fills you. Behind the best bid (depth unknown) only trade-throughs fill. |
+| Stops / brackets | triggered by regular last-sale prints (average-price, out-of-sequence and other non-last-sale prints are ignored), then filled like market orders. TP/SL are broker-held OCO. |
+| Fees (USD) | IBKR Pro Fixed $0.005/share, min $1, max 1 %. Sells add SEC Section 31 ($20.60 per $1M from 2026-04-04) and FINRA TAF ($0.000195/share, max $9.79 in 2026, paused Oct–Dec 2026). The rates are picked by trade date. |
+
+**Still optimistic:** your orders don't move the replayed market (other traders don't react to you), there's no hidden or midpoint liquidity, short sales assume shares are always available to borrow, and the replay can't know what you would have done differently with real-time news. Data is downloaded once per window and cached under `data/ticks/`.
 
 ## Order book 📖
 

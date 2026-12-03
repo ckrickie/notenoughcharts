@@ -16,8 +16,9 @@ import { IbkrClient, ibkrTradingMode, isPaperAccount } from './ibkr.mjs';
 import { checkOrder, sanitizeLimits, IBKR_DEFAULT_LIMITS } from './risk.mjs';
 import { loadSecrets, makeOwnerCheck, shieldPool, shieldDexInfo, shieldSearch } from './guard.mjs';
 import { PumpVenue } from './pump.mjs';
+import { previousSession } from './ticks.mjs';
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (name, d) => { const i = process.argv.indexOf('--' + name); return i > 0 ? process.argv[i + 1] : process.env['NEC_' + name.toUpperCase()] ?? d; };
 
@@ -28,7 +29,22 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   if (ibkr && !hub.ibkr) hub.ibkr = ibkr;
   const secrets = loadSecrets(dataDir, { ownerKey: ownerKey || process.env.NEC_OWNER_KEY, aliasSecret }); if (!hub.aliasSecret) hub.aliasSecret = secrets.aliasSecret;
   const isOwner = makeOwnerCheck(secrets.ownerKey);
-  let halted = null; // global kill: no orders, no new accounts until the owner resumes
+  let halted = null;
+  hub.ticks.cacheDir = path.join(dataDir, 'ticks');
+  // ---- tick replay venue: orders on REPLAY:…T markets execute inside the replay (latency, NBBO, queue position)
+  const tickOwner = new Map(); // venue order id → account id
+  const tickAcct = (o) => tickOwner.get(o.id) || tickOwner.get(o.parentId);
+  hub.onTickMarket = (mk) => {
+    mk.onFill = (f) => { const acct = tickAcct(f.order); if (!acct) return; try { broker.externalPartial(acct, f.order.id, { qty: f.qty, price: f.price, ccy: 'USD', time: f.time / 1000, netFee: f.fee,
+      extra: { liquidity: f.liquidity, commission: +f.commission.toFixed(4), secFee: +f.secFee.toFixed(4), taf: +f.taf.toFixed(4), slippageBps: f.slippageBps, latencyMs: f.latencyMs } }); } catch (e) { log('tick fill', e.message); } };
+    mk.onOrder = (o, st, why) => { const acct = tickAcct(o); if (!acct) return; try {
+      if (st === 'accepted') { tickOwner.set(o.id, acct); const a = broker.get(acct), bo = a.orders.find((x) => x.id === o.id);
+        if (!bo) broker.addPending(acct, { id: o.id, symbol: mk.symbol, side: o.side, qty: o.qty, type: o.type, venue: 'tick', note: o.tag, status: 'open', tif: 'day', fields: { limit: o.limit, stop: o.stop, oco: o.oco, parent: o.parentId } });
+        else if (bo.status === 'submitted') { bo.status = o.type === 'stop' ? 'open' : bo.filled ? 'partial' : 'open'; broker.dirty = true; } }
+      else if (st === 'canceled' || st === 'rejected') broker.externalFail(acct, o.id, 'canceled', why || st, 0);
+    } catch (e) { log('tick order', e.message); } };
+  };
+  const tickCancel = (a, id) => { let n = 0; for (const o of a.orders.filter((x) => x.venue === 'tick' && (id === 'all' || x.id === id))) { const mk = hub.markets.get(o.symbol); if (mk?.cancel(o.id)) n++; } return n; }; // global kill: no orders, no new accounts until the owner resumes
   const ibCheck = setInterval(() => hub.checkIbkr(), 30000); ibCheck.unref?.(); await hub.checkIbkr();
   if (ibkr) log(`IBKR gateway ${hub.ib.authenticated ? 'connected' : hub.ib.reachable ? 'reachable, NOT logged in' : 'not reachable'} · trading: ${ibkrTradingMode().toUpperCase()}`);
   const clients = new Set();
@@ -77,11 +93,12 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     for (const c of clients) {
       if (!c.symbols.has(t.symbol)) continue;
       const last = c.sent.get(t.symbol) || 0;
-      if (now - last < c.minGap) { c.pending.set(t.symbol, t); continue; }
+      // throttled: keep the newest price but add up the volume, so coalescing never loses traded size
+      if (now - last < c.minGap) { const prev = c.pending.get(t.symbol); c.pending.set(t.symbol, prev ? { ...t, size: (prev.size || 0) + (t.size || 0) } : t); continue; }
       c.sent.set(t.symbol, now); c.pending.delete(t.symbol); send(c, 'tick', packTick(t));
     }
   }
-  const packTick = (t) => ({ s: t.symbol, t: t.time, p: t.last, b: t.bid, a: t.ask, v: t.size || 0, ...(t.delayed ? { d: 1 } : {}) });
+  const packTick = (t) => ({ s: t.symbol, t: t.time, p: t.last, b: t.bid, a: t.ask, v: t.size || 0, ...(t.bidSize != null ? { bs: t.bidSize, as: t.askSize } : {}), ...(t.delayed ? { d: 1 } : {}) });
   function send(c, event, data) { try { c.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch (e) {} }
   const flush = setInterval(() => { // deliver coalesced ticks and account snapshots
     const now = Date.now();
@@ -153,7 +170,7 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
       }
       return Array.isArray(b.orders) ? { orders: out } : out[0];
     }],
-    ['DELETE', /^\/api\/accounts\/([^/]+)\/orders(?:\/([^/]+))?$/, async (q, b, m, tok) => { const a = broker.auth(m[1], tok); if (a.route === 'ibkr') return { canceled: await ibCancel(a, m[2] || 'all') }; return { canceled: broker.cancel(m[1], m[2] || 'all') }; }],
+    ['DELETE', /^\/api\/accounts\/([^/]+)\/orders(?:\/([^/]+))?$/, async (q, b, m, tok) => { const a = broker.auth(m[1], tok); if (a.route === 'ibkr') return { canceled: await ibCancel(a, m[2] || 'all') }; const id = m[2] || 'all', venue = id !== 'all' && a.orders.find((x) => x.id === id)?.venue === 'tick'; return venue ? { cancelRequested: tickCancel(a, id), note: 'cancel is in flight (latency) — you can still be filled before it arrives' } : { canceled: broker.cancel(m[1], id) + tickCancel(a, 'all' === id ? 'all' : '') }; }],
     ['POST', /^\/api\/accounts\/([^/]+)\/close$/, async (q, b, m, tok) => {
       const a = broker.auth(m[1], tok); if (a.route === 'ibkr') return { orders: await ibClose(a, b.symbol) };
       const syms = b.symbol ? [hub.resolve(b.symbol).id] : Object.keys(a.positions), out = [];
@@ -164,6 +181,11 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     ['GET', /^\/api\/memes$/, () => ({ note: 'Simulated meme coins on an AMM. Most rug. Fate stays hidden until it happens.', coins: hub.memes().list() })],
     ['GET', /^\/api\/dex\/(trending|new|search)$/, async (q, b, m, tok, ctx) => { const network = q.get('network') || 'solana', pools = await hub.dexList(m[1], network, q.get('q')); return { network, source: 'GeckoTerminal / DexScreener (real on-chain pools, prices in USD)', ...(ctx.owner ? {} : { shielded: 'token names hidden from agents' }), pools: ctx.owner ? pools : pools.map(shieldPool) }; }],
     ['GET', /^\/api\/dex\/info$/, async (q, b, m, tok, ctx) => { const d = await hub.dexInfo(q.get('symbol') || q.get('id')); return ctx.owner ? d : shieldDexInfo(d); }],
+    // ---- quant replay: past US sessions at tick level, point in time
+    ['POST', /^\/api\/quant\/replay$/, async (q, b) => hub.startTickReplay({ symbol: b.symbol, date: b.date, from: b.from, to: b.to, speed: b.speed ?? 1, latencyMs: b.latencyMs ?? 150, jitterMs: b.jitterMs ?? 60, commission: b.commission, paused: !!b.paused, startAt: b.startAt })],
+    ['GET', /^\/api\/quant\/(news|tape|info)$/, (q, b, m) => { const mk = hub.market(hub.resolve(q.get('symbol')).id); if (mk.kind !== 'tick') throw new FeedError('not a tick replay'); return m[1] === 'news' ? { asOf: mk.clock, news: mk.news() } : m[1] === 'tape' ? { asOf: mk.clock, quote: mk.quote, trades: mk.tape(Math.min(500, +q.get('n') || 50)) } : mk.info(); }],
+    ['GET', /^\/api\/quant\/data$/, async (q) => hub.tickData(q.get('symbol'), q.get('date'), q.get('from') || '09:25', q.get('to') || '10:30')],
+    ['GET', /^\/api\/quant\/status$/, () => ({ alpaca: hub.ticks.configured ? 'keys set' : 'missing: set ALPACA_KEY_ID / ALPACA_SECRET_KEY (free account at alpaca.markets)', defaultDate: previousSession(), note: 'Free plan: full SIP trades + quotes older than 15 minutes.' })],
     // ---- pump mode: real pump.fun launches, pump.fun execution, names hidden from agents
     ['GET', /^\/api\/pump\/status$/, () => ({ ...hub.pumpFeed().status(), exec: pumpVenue().config() })],
     ['GET', /^\/api\/pump\/config$/, () => pumpVenue().config()],
@@ -195,6 +217,21 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   }
   async function routeOrder(a, o, quote) {
     if (halted) return { status: 'rejected', reason: 'global kill switch is on: ' + halted, symbol: o.symbol };
+    const tmk = hub.markets.get(o.symbol);
+    if (tmk?.kind === 'tick') {
+      if (a.route === 'ibkr') return { status: 'rejected', reason: 'replays are paper-only', symbol: o.symbol };
+      const q = tmk.quote, side = String(o.side).toLowerCase(), fx = hub.fx('USD', a.base), ref = side === 'buy' ? q.ask : q.bid;
+      const qty = Math.floor(o.qty != null ? +o.qty : o.notional != null ? +o.notional / (ref * fx) : 0);
+      if (!(qty > 0)) return { status: 'rejected', reason: 'size too small for one share', symbol: o.symbol };
+      const why = checkOrder(a, { symbol: o.symbol, side, qty }, { position: a.positions[o.symbol]?.qty || 0, price: o.limit || ref, fx, equity: broker.summary(a.id, true).equity });
+      if (why) return { status: 'rejected', reason: 'risk: ' + why, symbol: o.symbol, side, qty };
+      const type = o.type || (o.limit ? 'limit' : o.stop ? 'stop' : 'market');
+      const rec = broker.addPending(a.id, { symbol: o.symbol, side, qty, type, venue: 'tick', note: o.note, tif: 'day', fields: { limit: o.limit ? +o.limit : undefined, stop: o.stop ? +o.stop : undefined, tp: o.tp ? +o.tp : undefined, sl: o.sl ? +o.sl : undefined } });
+      tickOwner.set(rec.id, a.id);
+      try { const v = tmk.submit({ id: rec.id, side, qty, type, limit: o.limit, stop: o.stop, tp: o.tp, sl: o.sl, tag: o.note }); rec.latencyMs = v.latencyMs; }
+      catch (e) { broker.externalFail(a.id, rec.id, 'rejected', e.message, 0); return { ...rec, status: 'rejected', reason: e.message }; }
+      return rec;
+    }
     if (o.symbol.startsWith('PUMP:')) {
       if (a.route === 'ibkr') return { status: 'rejected', reason: 'pump coins are paper-only', symbol: o.symbol };
       const eq = broker.summary(a.id, true).equity, side = String(o.side).toLowerCase();
@@ -231,7 +268,7 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   }
   async function kill(a, reason) {
     a.killed = reason; broker.dirty = true;
-    let canceled = 0; try { canceled = a.route === 'ibkr' ? await ibCancel(a, 'all') : broker.cancel(a.id, 'all'); } catch (e) { log('kill cancel failed', a.name, e.message); }
+    let canceled = 0; try { canceled = a.route === 'ibkr' ? await ibCancel(a, 'all') : broker.cancel(a.id, 'all') + tickCancel(a, 'all'); } catch (e) { log('kill cancel failed', a.name, e.message); }
     log(`KILL SWITCH ${a.name}: ${reason} (${canceled} orders canceled)`); return { account: a.name, killed: reason, canceled };
   }
   async function summaryOf(a) { if (a.route === 'ibkr') return ibSummary(a); return { ...broker.summary(a.id), route: 'sim', limits: a.limits || {}, killed: a.killed || null }; }

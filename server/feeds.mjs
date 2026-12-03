@@ -6,6 +6,8 @@ import { Launchpad } from '../src/memes.js';
 import { IB_EXCHANGES } from './ibkr.mjs';
 import { resample } from '../src/bars.js';
 import { PumpFeed } from './pump.mjs';
+import { AlpacaTicks, previousSession, parseNs } from './ticks.mjs';
+import { TickReplay } from '../src/tickreplay.js';
 import { DexClient, parseDexId, quoteFromPair, NETWORKS as DEX_NETWORKS, BN_MEMES, BN_TAKER_BPS, binanceMemeRows } from '../src/dex.js';
 
 export const IV_SEC = { '1s': 1, '5s': 5, '15s': 15, '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '2h': 7200, '4h': 14400, '1d': 86400, '1w': 604800, '1M': 2592000 };
@@ -23,6 +25,7 @@ export class FeedHub {
   constructor({ tdKey = '', finnhubKey = '', alpacaKey = '', alpacaSecret = '', cgKey = '', pumpKey = '', pump = null, ibkr = null, mode = 'delayed', fetch = globalThis.fetch, WebSocket = globalThis.WebSocket, log = () => {}, tdPollSec = 60, stooqPollSec = 30, alpPollSec = 15, dexPollSec = 3, dex } = {}) {
     Object.assign(this, { tdKey, finnhubKey, alpacaKey, alpacaSecret, ibkr, fetch, WS: WebSocket, log, tdPollSec, stooqPollSec, alpPollSec, dexPollSec });
     this.dex = dex || new DexClient({ fetch: (u, o) => this.fetch(u, o), cgKey, log });
+    this.ticks = new AlpacaTicks({ key: alpacaKey, secret: alpacaSecret, fetch: (u, o) => this.fetch(u, o), log });
     this.pumpKey = pumpKey; this._pump = pump; this.pumpView = { delayMs: 0, netOf: () => 0 }; this.aliasSecret = null;
     this.mode = 'delayed'; this.ib = { reachable: false, authenticated: false }; this.wantMode = mode;
     this.subs = new Map(); // id -> {listeners:Set, stop:fn, quote}
@@ -60,6 +63,8 @@ export class FeedHub {
 
   /** How fresh a source's prices are: live | delayed | simulated | eod */
   feedOf(r) {
+    if (r.src === 'ALP' && this._alpLive) return 'iex';
+    if (r.src === 'REPLAY' && this.markets.get(r.id)?.kind === 'tick') return 'replay';
     return { BINANCE: 'live', DEX: 'live', PUMP: 'live', FH: 'live', TD: 'live', STOOQ: 'delayed', ALP: 'delayed', SIM: 'simulated', MEME: 'simulated', REPLAY: 'simulated' }[r.src] || (r.src === 'IB' ? (this.subs.get(r.id)?.quote?.feed || (this.mode === 'live' ? 'live' : 'delayed')) : 'delayed');
   }
   // ------------------------------------------------------------------ data mode (live is locked until IBKR is connected)
@@ -202,6 +207,22 @@ export class FeedHub {
     this._adopt(id, mk);
     return { id, ...mk.info(), bars: h.bars.length };
   }
+  /**
+   * Tick-level replay of a past US session (Alpaca SIP trades + NBBO quotes). Point in time: the market only ever
+   * reveals events up to its clock. Returns the market info; trade it like any other symbol (id REPLAY:…T).
+   */
+  async startTickReplay({ symbol, date, from = '09:25', to = '10:30', speed = 1, latencyMs = 150, jitterMs = 60, commission = 'ibkr-fixed', paused = false, startAt, onProgress } = {}) {
+    if (!symbol) throw new FeedError('symbol required');
+    date = date || previousSession(); let data;
+    try { data = await this.ticks.window(symbol, date, { from, to, onProgress }); } catch (e) { throw new FeedError(e.message, e.status || 502); }
+    const id = `REPLAY:${data.symbol}_${date.replace(/-/g, '')}_${from.replace(':', '')}T`;
+    this.markets.get(id)?.set({ paused: true });
+    const mk = new TickReplay(id, data, { speed, latencyMs, jitterMs, commission, startAt: startAt ? (await import('./ticks.mjs')).nyTime(date, startAt) : undefined });
+    mk.set({ paused }); this._adopt(id, mk); this.onTickMarket?.(mk);
+    return { id, ...mk.info() };
+  }
+  /** raw tick data for local backtests (cached on disk after the first download) */
+  async tickData(symbol, date, from, to) { try { return await this.ticks.window(symbol, date || previousSession(), { from, to }); } catch (e) { throw new FeedError(e.message, e.status || 502); } }
   control(input, opts) { const r = this.resolve(input); if (r.src === 'MEME' && opts.launchpadSpeed != null) this.launchpadSpeed = +opts.launchpadSpeed; return this.market(r.id).set(opts); }
   listMarkets() { return [...this.markets.values()].map((m) => m.info()); }
 
@@ -232,7 +253,7 @@ export class FeedHub {
     if (r.src === 'PUMP') { try { return this.pumpFeed().stream(r.id, (q) => this._emit(r.id, q), this.pumpView); } catch (e) { this.log('pump', e.message); return () => {}; } }
     if (r.src === 'FH') return this._finnhubStream(r);
     if (r.src === 'TD') return this._poll(r, () => this._tdQuote(r), this.tdPollSec);
-    if (r.src === 'ALP') return this._poll(r, () => this._alpQuote(r), this.alpPollSec);
+    if (r.src === 'ALP') return this.WS ? this._alpStream(r) : this._poll(r, () => this._alpQuote(r), this.alpPollSec);
     if (r.src === 'IB') return this._ibStream(r);
     return this._poll(r, () => this._stooqQuote(r), this.stooqPollSec);
   }
@@ -310,6 +331,36 @@ export class FeedHub {
     if (!Array.isArray(t)) throw new FeedError('Binance: ' + (t.msg || 'error'), 502);
     const v = binanceMemeRows(t, b, this.fx('USD'));
     this._bnMemes = { t: now, v }; return v;
+  }
+  /**
+   * Alpaca's free real-time feed: IEX trades + IEX top of book over ONE shared websocket (the free plan allows one
+   * connection). IEX is a single exchange (~2-3 % of volume): prices are real-time, but the spread is IEX's, not the
+   * NBBO, and volume is only IEX's. Falls back to 15-min delayed SIP polling if the stream fails.
+   */
+  _alpStream(r) {
+    const S = (this._alpSyms ||= new Map()); S.set(r.sym, { r, bid: null, ask: null });
+    const sub = (action, syms) => { if (this._alpWs?.readyState === 1 && this._alpAuthed) this._alpWs.send(JSON.stringify({ action, trades: syms, quotes: syms })); };
+    if (!this._alpWs) {
+      const connect = () => {
+        let ws; try { ws = new this.WS('wss://stream.data.alpaca.markets/v2/iex'); } catch (e) { return; } this._alpWs = ws; this._alpAuthed = false;
+        ws.onmessage = (e) => { let list; try { list = JSON.parse(e.data); } catch (x) { return; }
+          for (const m of Array.isArray(list) ? list : [list]) {
+            if (m.T === 'success' && m.msg === 'connected') ws.send(JSON.stringify({ action: 'auth', key: this.alpacaKey, secret: this.alpacaSecret }));
+            else if (m.T === 'success' && m.msg === 'authenticated') { this._alpAuthed = true; this._alpLive = true; sub('subscribe', [...S.keys()]); }
+            else if (m.T === 'error') { this.log('alpaca stream:', m.msg); this._alpLive = false; if (/auth|connection limit/i.test(m.msg || '')) { this._alpFailed = true; try { ws.close(); } catch (x) {} } }
+            else if (m.T === 't' || m.T === 'q') { const x = S.get(m.S); if (!x) continue;
+              if (m.T === 'q') { x.bid = m.bp || x.bid; x.ask = m.ap || x.ask; }
+              const last = m.T === 't' ? (x.last = m.p) : x.last ?? (x.bid && x.ask ? (x.bid + x.ask) / 2 : null); if (!last) continue;
+              this._emit(x.r.id, { symbol: x.r.id, time: parseNs(m.t) / 1000, last, bid: x.bid || last, ask: x.ask || last, bidSize: m.bs, askSize: m.as, ccy: 'USD', size: m.T === 't' ? m.s : 0, feed: 'iex' }); }
+          } };
+        ws.onclose = () => { this._alpWs = null; this._alpAuthed = false; this._alpLive = false; if (S.size && !this._alpFailed) { this._alpRe = setTimeout(connect, 3000); this._alpRe.unref?.(); } };
+        ws.onerror = () => {};
+      };
+      connect();
+    } else sub('subscribe', [r.sym]);
+    // seed with the delayed snapshot so the chart has a price before the first IEX print, and keep polling if the stream is down
+    const poll = this._poll(r, async () => (this._alpLive ? null : this._alpQuote(r)), this.alpPollSec);
+    return () => { poll(); S.delete(r.sym); sub('unsubscribe', [r.sym]); if (!S.size) { try { this._alpWs?.close(); } catch (e) {} } };
   }
   _finnhubStream(r) {
     const spread = (p) => p * 0.0001;

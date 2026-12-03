@@ -31,6 +31,11 @@ const HELP = `nec — NotEnoughCharts paper trading (no real money)
   nec pump buy PUMP:X 0.1 [--slip 10] [--prio 0.0005] [--protect]   spend 0.1 SOL (or "€5"); waits for the tx result
   nec pump sell PUMP:X 50%|all|TOKENS [--slip 10] [--prio …]
   nec pump config | status             execution model (latency, fees, sandwich odds)
+  nec quant replay AAPL [--date YYYY-MM-DD] [--from 09:25] [--to 10:30] [--speed 1] [--latency 150] [--paused]
+                                       replay a past US session tick by tick (Alpaca SIP, point in time); trade it with buy/sell
+  nec quant info|news|tape REPLAY:…    replay clock, headlines published so far, last prints
+  nec quant run STRATEGY.mjs AAPL [--date …] [--from …] [--to …] [--latency 150] [--cash 100000] [--csv fills.csv]
+                                       headless backtest at full speed (millions of events/s), same execution model
   nec limits [--max-order 500] [--max-position 2000] [--max-daily-loss 3] [--max-orders-per-min 10] [--symbols A,B]
   nec kill [--all] | unkill            stop an account (or every account); unkill/limits/reset need the owner key
   nec whoami                           agent or owner?   Owner commands read NEC_OWNER_KEY from the environment
@@ -188,6 +193,40 @@ switch (cmd) {
   }
   case 'whoami': { const j = await api('GET', '/api/whoami'); out(j, `${j.owner ? 'OWNER' : 'agent'} · ${j.note}${j.halted ? ' · GLOBAL KILL: ' + j.halted : ''}`); break; }
   case 'resume': { const j = await api('POST', '/api/resume', {}); out(j, 'global kill switch released'); break; }
+  case 'quant': {
+    const sub = pos[1];
+    if (sub === 'status') { const j = await api('GET', '/api/quant/status'); out(j, `Alpaca: ${j.alpaca} · default date ${j.defaultDate} · ${j.note}`); break; }
+    if (sub === 'replay') {
+      const sym = pos[2] || die('usage: nec quant replay AAPL [--date YYYY-MM-DD] [--from 09:25] [--to 10:30] [--speed 1]');
+      if (!flags.json) console.log('loading every trade and quote (first time per window can take a while, then it is cached)…');
+      const j = await api('POST', '/api/quant/replay', { symbol: sym, date: flags.date, from: flags.from, to: flags.to, speed: flags.speed != null ? +flags.speed : 1, latencyMs: flags.latency != null ? +flags.latency : undefined, paused: !!flags.paused, startAt: flags.start });
+      out(j, `${j.id} · ${j.underlying} ${j.date} ${j.window} · ${j.events.trades.toLocaleString('en-US')} trades, ${j.events.quotes.toLocaleString('en-US')} quotes · clock ${j.nyTime} NY · speed ${j.speed}x${j.paused ? ' (paused)' : ''}\nexecution: latency ${j.execution.latencyMs}±${j.execution.jitterMs} ms · ${j.execution.commission} · SEC $${j.execution.secFeePerMillion}/M · TAF $${j.execution.tafPerShare}/share\ntrade it: nec buy ${j.id} 10 | nec sell ${j.id} 10 --limit 201.5 · control: nec sim ${j.id} --speed 5 | --pause | --resume`);
+      break;
+    }
+    if (['info', 'news', 'tape'].includes(sub)) {
+      const sym = pos[2] || die(`usage: nec quant ${sub} REPLAY:…`), j = await api('GET', `/api/quant/${sub}?symbol=${encodeURIComponent(sym)}&n=${flags.n || 30}`);
+      const t = (ms) => new Date(ms).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: false });
+      out(j, sub === 'info' ? `${j.symbol} · ${j.nyTime} NY · ${(j.progress * 100).toFixed(1)}% · speed ${j.speed}x${j.paused ? ' paused' : ''}${j.done ? ' · FINISHED' : ''}`
+        : sub === 'news' ? (j.news.length ? j.news.map((x) => `${t(x.time)} ${x.source || ''}: ${x.headline}`).join('\n') : 'no headlines published yet (as of the replay clock)')
+        : j.trades.map((x) => `${t(x.t * 1000)}.${String(Math.floor(x.t * 1000 % 1000)).padStart(3, '0')} ${x.p} × ${x.q} ${x.x}${x.c && x.c !== '@' ? ' [' + x.c + ']' : ''}`).join('\n'));
+      break;
+    }
+    if (sub === 'run') {
+      const file = pos[2], sym = pos[3]; if (!file || !sym) die('usage: nec quant run STRATEGY.mjs AAPL [--date …] [--from 09:30] [--to 10:30]');
+      const { backtest } = await import(new URL('../src/tickreplay.js', import.meta.url));
+      const strat = (await import(path.resolve(file))).default || die('strategy file must `export default { onBar(bar, ctx) {…} }`');
+      if (!flags.json) console.error('loading ticks…');
+      const data = await api('GET', `/api/quant/data?symbol=${encodeURIComponent(sym)}&date=${flags.date || ''}&from=${flags.from || '09:25'}&to=${flags.to || '10:30'}`);
+      const r = backtest(data, strat, { cash: +(flags.cash || 100000), latencyMs: +(flags.latency ?? 150), jitterMs: +(flags.jitter ?? 60), commission: flags.commission || 'ibkr-fixed', seed: +(flags.seed || 42) });
+      if (flags.csv) fs.writeFileSync(flags.csv, 'time_ny,side,qty,price,fee_usd,liquidity,slippage_bps,tag\n' + r.fills.map((f) => [new Date(f.time).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour12: false }), f.side, f.qty, f.price, f.fee, f.liquidity, f.slippageBps, f.tag || ''].join(',')).join('\n'));
+      out(r, [`${r.symbol} ${r.date} ${r.window}: ${r.events.toLocaleString('en-US')} events in ${r.ms} ms (${(r.eventsPerSec / 1e6).toFixed(1)} M/s)`,
+        `P&L ${sgn(r.pnl)} USD (${pct(r.returnPct)}) · fees ${n(r.fees)} USD · max drawdown ${r.maxDrawdownPct}% · ${r.fills.length} fills · open position ${r.openPosition}`,
+        `assumptions: latency ${r.assumptions.latencyMs}±${r.assumptions.jitterMs} ms · ${r.assumptions.commission} · SEC $${r.assumptions.secFeePerMillion}/M · TAF $${r.assumptions.tafPerShare}/share`,
+        ...r.logs.slice(-15), flags.csv ? 'fills written to ' + flags.csv : ''].filter(Boolean).join('\n'));
+      break;
+    }
+    die('usage: nec quant status|replay|info|news|tape|run');
+  }
   case 'pump': {
     const sub = pos[1], sol = (x) => x == null ? '—' : n(x, x >= 10 ? 1 : 3) + ' SOL';
     const age = (s) => s < 120 ? s + 's' : s < 7200 ? Math.round(s / 60) + 'm' : Math.round(s / 3600) + 'h';

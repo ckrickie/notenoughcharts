@@ -217,7 +217,7 @@ const nec = {
   stream(sym, iv, onBar, onTick) {
     this.es?.close();
     const es = this.es = new EventSource(SERVER + '/api/stream?accounts=*&hz=30&symbols=' + encodeURIComponent(sym));
-    es.addEventListener('tick', (e) => { const t = JSON.parse(e.data); onTick({ symbol: t.s, time: t.t, last: t.p, bid: t.b, ask: t.a, size: t.v, delayed: !!t.d }); });
+    es.addEventListener('tick', (e) => { const t = JSON.parse(e.data); onTick({ symbol: t.s, time: t.t, last: t.p, bid: t.b, ask: t.a, size: t.v, delayed: !!t.d, ...(t.bs != null ? { bidSize: t.bs, askSize: t.as } : {}) }); });
     for (const ev of ['fill', 'order', 'account']) es.addEventListener(ev, (e) => this.handlers[ev]?.(JSON.parse(e.data)));
     return () => { es.close(); if (this.es === es) this.es = null; };
   },

@@ -109,7 +109,7 @@ export class PaperBroker {
   /** record an order that another venue executes; status 'submitted' (in flight, not cancelable) or 'rejected' */
   addPending(accountId, o) {
     const a = this.get(accountId);
-    const order = { id: rid('ord_'), symbol: o.symbol, side: o.side, qty: r6(o.qty || 0), filled: 0, type: o.type || 'market', tif: 'ioc', status: o.status || 'submitted', created: this.now(), venue: o.venue, note: o.note ? String(o.note).slice(0, 200) : undefined, ...(o.pump ? { pump: o.pump } : {}), ...(o.reason ? { reason: o.reason } : {}) };
+    const order = { id: o.id || rid('ord_'), symbol: o.symbol, side: o.side, qty: r6(o.qty || 0), filled: 0, type: o.type || 'market', tif: o.tif || 'ioc', status: o.status || 'submitted', created: this.now(), venue: o.venue, note: o.note ? String(o.note).slice(0, 200) : undefined, ...(o.pump ? { pump: o.pump } : {}), ...(o.reason ? { reason: o.reason } : {}), ...(o.fields || {}) };
     if (order.status === 'submitted') a.orders.push(order); else this._remember(a, order);
     this.dirty = true; this.onEvent({ type: 'order', account: a.id, order }); return order;
   }
@@ -117,6 +117,16 @@ export class PaperBroker {
     const a = this.get(accountId), o = a.orders.find((x) => x.id === orderId); if (!o) return null;
     o.qty = r6(qty); o.filled = 0;
     return this._fill(a, o, price, { ccy, time: time ?? this.now(), last: price, bid: price, ask: price, feeBps, netFee, forceVenue: true, extra });
+  }
+  /** one partial fill of a venue order that stays open (stocks fill in pieces against displayed size) */
+  externalPartial(accountId, orderId, { qty, price, ccy, time, netFee = 0, extra }) {
+    const a = this.get(accountId), o = a.orders.find((x) => x.id === orderId); if (!o) return null;
+    const shadow = { id: o.id, symbol: o.symbol, side: o.side, qty: r6(qty), filled: 0, type: o.type, note: o.note, venue: o.venue };
+    const f = this._fill(a, shadow, price, { ccy, time: time ?? this.now(), last: price, bid: price, ask: price, feeBps: 0, netFee, forceVenue: true, extra });
+    a.history = a.history.filter((x) => x !== shadow);
+    o.avgFill = r6(((o.avgFill || 0) * o.filled + qty * price) / (o.filled + qty)); o.filled = r6(o.filled + qty);
+    if (o.filled >= o.qty - 1e-9) { o.status = 'filled'; o.filledAt = time; a.orders = a.orders.filter((x) => x !== o); this._remember(a, o); } else o.status = 'partial';
+    this.dirty = true; this.onEvent({ type: 'order', account: a.id, order: o }); return f;
   }
   /** a venue order that did not fill; `cost` (account currency) is still charged, e.g. network fees of a failed tx */
   externalFail(accountId, orderId, status, reason, cost = 0, extra) {
@@ -128,7 +138,8 @@ export class PaperBroker {
   order(accountId, orderId) { const a = this.get(accountId); return a.orders.find((x) => x.id === orderId) || (a.history || []).find((x) => x.id === orderId) || null; }
   cancel(accountId, orderId) {
     const a = this.get(accountId);
-    const list = orderId === 'all' ? a.orders.filter((o) => o.status === 'open') : a.orders.filter((o) => o.id === orderId && o.status === 'open');
+    // orders working at an external venue (tick replay, pump) are canceled by that venue, with its latency
+    const list = orderId === 'all' ? a.orders.filter((o) => o.status === 'open' && !o.venue) : a.orders.filter((o) => o.id === orderId && o.status === 'open' && !o.venue);
     if (!list.length && orderId !== 'all') throw err('no open order ' + orderId, 404);
     for (const o of list) this._close(a, o, 'canceled');
     return list.length;
