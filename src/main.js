@@ -4,6 +4,7 @@ import { INDICATORS, BY_ID, defaults, run } from './indicators.js';
 import { PROVIDERS, INTERVALS, ivSec, loadSeries, saveSeries, NetworkBlocked, lastFromCache, SERVER, api, dexClient, binanceMemes, usdToEur, usdEurSync, ownerKey } from './data.js';
 import { BarBuilder, bucket } from './bars.js';
 import { createTrade } from './trade.js';
+import { createBook } from './book.js';
 import { Drawings, TOOLS } from './drawings.js';
 import WORKER_SRC from 'virtual:worker';
 
@@ -81,7 +82,7 @@ const S = {
   stopStream: null, loadToken: 0, loadingMore: false, noMore: false, tool: 'cursor', draft: null,
   hoverIdx: null, perf: {}, blocked: false,
 };
-let chart, mainSeries, drawings, trade = null;
+let chart, mainSeries, drawings, trade = null, book = null;
 
 // ------------------------------------------------------------------ theme & formatting
 const THEMES = {
@@ -394,7 +395,7 @@ function setBars(bars, meta, { keepRange = false } = {}) {
   // data must be strictly ascending in time with no duplicates (the chart library asserts on it)
   for (let i = 1; i < bars.length; i++) if (!(bars[i].time > bars[i - 1].time)) { const m = new Map(); for (const b of bars) m.set(b.time, b); bars = [...m.values()].sort((a, b) => a.time - b.time); break; }
   const t0 = performance.now();
-  const prevRange = keepRange ? chart.timeScale().getVisibleLogicalRange() : null;
+  const prevRange = keepRange ? chart.timeScale().getVisibleLogicalRange() : null, oldFirst = S.bars[0]?.time;
   S.bars = bars; S.meta = meta || {}; S.idx = new Map(bars.map((b, i) => [b.time, i]));
   S.builder = new BarBuilder(ivSec(L.iv), 1e12); S.builder.list = S.bars; engine.gen++;
   S.step = bars.length > 2 ? Math.min(...bars.slice(-20).map((b, i, a) => i ? b.time - a[i - 1].time : Infinity)) : ivSec(L.iv);
@@ -402,11 +403,16 @@ function setBars(bars, meta, { keepRange = false } = {}) {
   const np = precisionFor(bars[bars.length - 1]?.close || 1);
   const precisionChanged = np !== precision; precision = np;
   chart.applyOptions({ timeScale: { timeVisible: intraday() } });
+  // new dataset: drop the old indicator values first, otherwise their timestamps (e.g. 1h while switching to 1m)
+  // stay in the shared time scale for a moment and shift every bar index, so the view jumps into the past
+  if (!keepRange) for (const p of chart.panes()) for (const x of p.getSeries()) if (x !== mainSeries) try { x.setData([]); } catch (e) {}
   if (precisionChanged) { rebuildMainSeries(); rebuildAllStudies(); } else if (L.type === 'baseline') rebuildMainSeries(); else mainSeries.setData(mainData());
-  if (!prevRange) { const n = bars.length, w = Math.max(40, Math.min(n, Math.round($('#chart').clientWidth / 7))); chart.timeScale().setVisibleLogicalRange({ from: n - w, to: n + L.settings.rightOffset }); }
+  // older bars were prepended (history paging): shift the view by the same number of bars so it stays put
+  if (prevRange) { const k = oldFirst != null ? (S.idx.get(oldFirst) ?? 0) : 0; if (k) chart.timeScale().setVisibleLogicalRange({ from: prevRange.from + k, to: prevRange.to + k }); }
+  else { const n = bars.length, w = Math.max(40, Math.min(n, Math.round($('#chart').clientWidth / 7))); chart.timeScale().setVisibleLogicalRange({ from: n - w, to: n + L.settings.rightOffset }); }
   pushEngineData();
   drawings.set(store.get(drawKey(), []));
-  trade?.onSymbol();
+  trade?.onSymbol(); book?.onSymbol();
   S.perf.setData = performance.now() - t0;
   renderHeader(); renderLegend(); updateLegendValues();
   return computeStudies();
@@ -465,7 +471,7 @@ async function refreshTD() {
 let tickDirty = null;
 function onLiveTick(t) {
   if (!S.builder || !S.bars.length) return;
-  S.lastQuote = t; trade?.onQuote({ ...t, symbol: L.sym });
+  S.lastQuote = t; trade?.onQuote({ ...t, symbol: L.sym }); book?.onTick({ ...t, symbol: L.sym });
   const prevN = S.bars.length, { isNew } = S.builder.add(t.time, t.last, t.size || 0);
   let gap = false;
   if (isNew) { const n = S.bars.length; S.idx.set(S.bars[n - 1].time, n - 1); gap = n > 1 && S.bars[n - 1].time - S.bars[n - 2].time > ivSec(L.iv) * 1.5 && ivSec(L.iv) < 86400; }
@@ -507,9 +513,7 @@ async function onRangeChange(r) {
     if (token !== S.loadToken) return;
     const older = res.bars.filter((b) => b.time < S.bars[0].time);
     if (!older.length) { S.noMore = true; return; }
-    const range = chart.timeScale().getVisibleLogicalRange();
-    await setBars(older.concat(S.bars), S.meta, { keepRange: true });
-    chart.timeScale().setVisibleLogicalRange({ from: range.from + older.length, to: range.to + older.length });
+    await setBars(older.concat(S.bars), S.meta, { keepRange: true }); // setBars shifts the view by the prepended bars
   } catch (e) { S.noMore = true; } finally { S.loadingMore = false; }
 }
 
@@ -934,6 +938,7 @@ function buildUI() {
     if ((e.key === 'Delete' || e.key === 'Backspace') && drawings.selected >= 0) deleteSelected();
     if (e.key === '/' ) { e.preventDefault(); openSymbolSearch(); }
     if (e.key === 'i' && !e.metaKey && !e.ctrlKey) openIndicators();
+    if (e.key === 'b' && !e.metaKey && !e.ctrlKey) book?.toggle();
   });
   new ResizeObserver(() => positionLegends()).observe($('#chartWrap'));
   if (store.get('watchOpen', window.innerWidth >= 1100)) document.body.classList.add('watch-open');
@@ -947,6 +952,10 @@ function boot() {
   for (const st of L.studies) createStudyView(st);
   layoutPanes(); renderToolbar(); renderLegend();
   trade.render(); trade.start();
+  book = createBook({ h, fmt, getL: () => L, getS: () => S, lastQuote: () => S.lastQuote, api, server: !!SERVER, dexClient, toast,
+    eurOf: (x, c) => (c === 'EUR' ? x : /^(USD|USDT|USDC|FDUSD)$/.test(c) ? x * usdEurSync() : null),
+    prefill: (o) => { trade.prefill(o); toggleWatch(true); toast(`${o.side === 'buy' ? 'Buy' : 'Sell'} limit @ ${o.price} — set the size and send`); }, myOrders: (sym) => trade.myOrders(sym) });
+  $('#bookBtn').onclick = () => book.toggle(); book.init();
   if (L.src === 'csv') { L.src = 'demo'; L.sym = 'AAPL'; L.iv = '1d'; }
   if (SERVER) { const map = (w) => w.src === 'bn' ? { src: 'nec', sym: 'BINANCE:' + w.sym } : w.src === 'td' ? { src: 'nec', sym: 'TD:' + w.sym } : w.src === 'sim' || w.src === 'dx' ? { ...w, src: 'nec' } : w; Object.assign(L, map(L)); L.watch = L.watch.map(map); }
   load();
@@ -954,4 +963,4 @@ function boot() {
   $('#chart').addEventListener('pointerup', () => setTimeout(positionLegends, 30));
 }
 boot();
-window.NEC = { L, S, engine, live: onLiveBar, tick: onLiveTick, get trade() { return trade; }, get chart() { return chart; }, addStudy, removeStudy, load, setTool };
+window.NEC = { L, S, engine, live: onLiveBar, tick: onLiveTick, get trade() { return trade; }, get book() { return book; }, get chart() { return chart; }, addStudy, removeStudy, load, setTool };

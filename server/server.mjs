@@ -17,7 +17,7 @@ import { checkOrder, sanitizeLimits, IBKR_DEFAULT_LIMITS } from './risk.mjs';
 import { loadSecrets, makeOwnerCheck, shieldPool, shieldDexInfo, shieldSearch } from './guard.mjs';
 import { PumpVenue } from './pump.mjs';
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (name, d) => { const i = process.argv.indexOf('--' + name); return i > 0 ? process.argv[i + 1] : process.env['NEC_' + name.toUpperCase()] ?? d; };
 

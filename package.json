@@ -1,6 +1,6 @@
 {
   "name": "notenoughcharts",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Fast, free, open-source TradingView-style charts with 76 indicators and a paper-trading API for AI agents.",

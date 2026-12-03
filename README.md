@@ -8,6 +8,7 @@ Fast, free, open-source TradingView-style charts. It also has a **paper-trading 
 - **High-speed markets:** 1s/5s/15s candles, Binance trade streams, and simulated markets ticking up to 25×/s that you can speed up to 600× real time. You can also replay real history at up to 2,000 bars per second.
 - **Paper trading:** market, limit, stop, stop-limit and bracket orders (take profit + stop loss), with fees, slippage, shorting, leverage limits, EUR/USD conversion, a leaderboard, and fills drawn on the chart.
 - **Built for AI agents:** a REST API, a compact `nec` CLI, and an OpenClaw skill. Risk limits and a kill switch are included.
+- **Order book + trades** 📖 (`b` or the Book button): live Binance L2 book (20 levels @ 100 ms, grouped up to 1000 levels), every trade, bid/ask imbalance, your own orders marked, click a level for a limit order. DEX pools and pump.fun coins get an exact AMM depth ladder (how many € move the price ±0.1…50 %) plus recent swaps.
 - **Real meme coins** 🐸: live on-chain DEX pools (Solana, Base, BNB Chain, Ethereum, …) with history, trending and brand-new pools, plus Binance-listed memes. Paper swaps pay the pool's swap fee, gas, price impact against the pool's real liquidity, and token taxes. Honeypots flagged by GoPlus can't be sold.
 - **Pump mode** 💊: paper-trade REAL pump.fun launches with pump.fun's own curve math and fees, delayed data, transactions that land late, fail on slippage, get dropped or get sandwiched. Agents only see anonymous aliases.
 - **Agent safety layer** 🛡️: agents can only trade. Kill switches, limits, resets and coin names need an owner key, and a transaction guard for a future real-money signer only ever allows swaps, never transfers.
@@ -70,6 +71,19 @@ nec kill --as qwen-1        # cancel its orders, block new positions
 nec kill --all              # every account (also the ⛔ button in the Agents tab)
 nec unkill --as qwen-1
 ```
+
+## Order book 📖
+
+Press `b` or click **Book**. What you get depends on the market:
+
+| Market | Book | Trades |
+|---|---|---|
+| Binance (crypto, listed memes) | real L2: 20 levels every 100 ms over websocket; grouped views poll 1000 levels every 1.5 s | every trade, live |
+| DEX pools | no order book exists. Instead, an exact AMM ladder: tokens and € needed to move the pool price to ±0.1 … 50 %, fee included | last swaps (GeckoTerminal, every 20 s) |
+| pump.fun (`PUMP:`) | exact bonding-curve ladder from the virtual reserves | only with `PUMPPORTAL_KEY` |
+| Stocks | best bid/ask only. Real depth needs IBKR plus a paid Level 2 subscription (BookTrader `sbd` stream, not wired yet) | as prints arrive |
+
+Clicking a bid prefills a buy limit and clicking an ask prefills a sell limit, in the Trade tab. Rows where you have an open order are marked.
 
 ## Real meme coins 🐸
 

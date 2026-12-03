@@ -260,6 +260,14 @@ export class DexClient {
     return { ...pair, security, quote, fee: { swapBps: quote.feeBps, source: quote.venue.feeSource, networkUsd: quote.netFee, concentrated: quote.venue.concentrated }, roundTrip100: roundTrip(quote, 100), roundTrip1000: roundTrip(quote, 1000) };
   }
 
+  /** last swaps of a pool (GeckoTerminal, up to 300 in 24 h): [{t, p (USD), q (tokens), side, usd}] */
+  async trades(id) {
+    const r = parseDexId(id); if (!r) throw new DexError('expected DEX:<network>:<pool address>', 400);
+    const d = await this.gt(`/networks/${r.network}/pools/${r.address}/trades`, 15000);
+    return (d.data || []).map((x) => { const a = x.attributes, buy = a.kind === 'buy';
+      return { t: Date.parse(a.block_timestamp) / 1000, side: buy ? 'buy' : 'sell', p: +(buy ? a.price_to_in_usd : a.price_from_in_usd), q: +(buy ? a.to_token_amount : a.from_token_amount), usd: +a.volume_in_usd }; })
+      .filter((x) => x.p > 0 && x.q > 0).sort((a, b) => b.t - a.t);
+  }
   // ---------------------------------------------------------------- history
   /** OHLCV in USD of the pool's base token. Volume is USD volume. Gaps = minutes without trades. */
   async ohlcv(id, sec, { limit = 1000, before } = {}) {

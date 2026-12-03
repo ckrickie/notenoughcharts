@@ -152,7 +152,7 @@ export function createTrade(ctx) {
       st.tp = st.sl = undefined; act(async () => { const r = await B.place(st.account, o); if (r.status === 'rejected') throw new Error('Rejected: ' + r.reason); return r; }, null);
     } }, `${st.side === 'buy' ? 'Buy' : 'Sell'} ${short(sym)}`);
     t.append(sideBtns, h('div', { class: 'row' }, typeSel, px), h('div', { class: 'row' }, qty, mode), h('details', { open: !!(st.tp || st.sl) }, h('summary', { class: 'muted small' }, 'Bracket (TP / SL)'), h('div', { class: 'row' }, tp, sl)), estEl, submit);
-    if (!server && !/^SIM:|^REPLAY:/.test(sym) && ctx.getL().src !== 'bn') t.append(h('div', { class: 'muted small' }, 'Orders fill on this symbol’s live price updates. CSV/demo data has none: use a SIM: or crypto symbol.'));
+    if (!server && !/^SIM:|^REPLAY:|^MEME:/.test(sym) && !['bn', 'dx'].includes(ctx.getL().src)) t.append(h('div', { class: 'muted small' }, 'Orders fill on this symbol’s live price updates. CSV/demo data has none: use a SIM: or crypto symbol.'));
     return t;
   }
   function agentsView() {
@@ -249,9 +249,13 @@ export function createTrade(ctx) {
 
   // ---------------------------------------------------------------- public
   return {
+    /** from the order book: limit order at a clicked price */
+    prefill({ side, type, price }) { st.side = side; st.type = type; st.px = +(+price).toPrecision(10); st.tab = 'trade'; store.set('sideTab', 'trade'); render(); refresh(); },
+    /** your open orders on a symbol, for markers in the order book */
+    myOrders(sym) { const s = st.summaries[st.account]; return (s?.openOrders || []).filter((o) => o.symbol === sym && (o.limit || o.stop)).map((o) => ({ side: o.side, type: o.type, qty: o.qty - (o.filled || 0), price: o.limit ?? o.stop })); },
     setTab(tab) { st.tab = tab; store.set('sideTab', tab); render(); if (tab !== 'watch') refresh(); },
     get tab() { return st.tab; },
-    onSymbol() { loadFills(); refresh(); },
+    onSymbol() { const sym = ctx.getL().sym; if (st.lastSym && st.lastSym !== sym) { st.px = undefined; st.tp = st.sl = undefined; } st.lastSym = sym; loadFills(); refresh(); },
     onMainSeries() { st.markers = null; overlays(); },
     onQuote(q) { if (local) local.onQuote(q); },
     start() { refresh(); loadFills(); clearInterval(st.timer); st.timer = setInterval(() => { if (!document.hidden && (st.tab !== 'watch' || st.watched.size || st.account)) refresh(); }, server ? 2000 : 1000); },
