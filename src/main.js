@@ -5,6 +5,7 @@ import { PROVIDERS, INTERVALS, ivSec, loadSeries, saveSeries, NetworkBlocked, la
 import { BarBuilder, bucket } from './bars.js';
 import { createTrade } from './trade.js';
 import { createBook } from './book.js';
+import { createOrderflow } from './orderflow.js';
 import { Drawings, TOOLS } from './drawings.js';
 import WORKER_SRC from 'virtual:worker';
 
@@ -82,7 +83,7 @@ const S = {
   stopStream: null, loadToken: 0, loadingMore: false, noMore: false, tool: 'cursor', draft: null,
   hoverIdx: null, perf: {}, blocked: false,
 };
-let chart, mainSeries, drawings, trade = null, book = null;
+let chart, mainSeries, drawings, trade = null, book = null, orderflow = null;
 
 // ------------------------------------------------------------------ theme & formatting
 const THEMES = {
@@ -122,7 +123,7 @@ function chartOptions() {
 }
 
 function mainSeriesFor(type) {
-  const up = L.settings.up, dn = L.settings.down;
+  const dim = orderflow?.dims(), up = L.settings.up + (dim ? '38' : ''), dn = L.settings.down + (dim ? '38' : '');
   const common = { priceLineVisible: L.settings.priceLine, priceFormat: { type: 'price', precision, minMove: 1 / 10 ** precision } };
   switch (type) {
     case 'bars': return chart.addSeries(LC.BarSeries, { ...common, upColor: up, downColor: dn, thinBars: false }, 0);
@@ -164,12 +165,13 @@ function createChart() {
 }
 
 function rebuildMainSeries() {
-  if (mainSeries) { if (drawings) mainSeries.detachPrimitive(drawings); mainSeries.detachPrimitive(overlayLayer); chart.removeSeries(mainSeries); }
+  if (mainSeries) { if (drawings) mainSeries.detachPrimitive(drawings); mainSeries.detachPrimitive(overlayLayer); if (orderflow) mainSeries.detachPrimitive(orderflow.prim); chart.removeSeries(mainSeries); }
   mainSeries = mainSeriesFor(L.type);
   if (S.bars.length) mainSeries.setData(mainData());
   if (!drawings) drawings = new Drawings({ timeToLogical, fmt: (p) => fmt(p) });
   mainSeries.attachPrimitive(drawings);
   mainSeries.attachPrimitive(overlayLayer);
+  orderflow?.onMainSeries(mainSeries);
   trade?.onMainSeries();
   // keep overlay studies above the main series on the price scale
   mainSeries.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: hasVolume() ? 0.22 : 0.08 } });
@@ -409,17 +411,17 @@ function setBars(bars, meta, { keepRange = false } = {}) {
   if (precisionChanged) { rebuildMainSeries(); rebuildAllStudies(); } else if (L.type === 'baseline') rebuildMainSeries(); else mainSeries.setData(mainData());
   // older bars were prepended (history paging): shift the view by the same number of bars so it stays put
   if (prevRange) { const k = oldFirst != null ? (S.idx.get(oldFirst) ?? 0) : 0; if (k) chart.timeScale().setVisibleLogicalRange({ from: prevRange.from + k, to: prevRange.to + k }); }
-  else { const n = bars.length, w = Math.max(40, Math.min(n, Math.round($('#chart').clientWidth / 7))); chart.timeScale().setVisibleLogicalRange({ from: n - w, to: n + L.settings.rightOffset }); }
+  else { const n = bars.length, w = Math.max(40, Math.min(n, Math.round($('#chart').clientWidth / 7))); const ro = orderflow?.rightOffset() ?? L.settings.rightOffset; chart.timeScale().setVisibleLogicalRange({ from: n - w + ro - L.settings.rightOffset, to: n + ro }); }
   pushEngineData();
   drawings.set(store.get(drawKey(), []));
-  trade?.onSymbol(); book?.onSymbol();
+  trade?.onSymbol(); book?.onSymbol(); orderflow?.onSymbol();
   S.perf.setData = performance.now() - t0;
   renderHeader(); renderLegend(); updateLegendValues();
   return computeStudies();
 }
 function pushEngineData() {
-  const n = S.bars.length, d = { t: new Float64Array(n), o: new Float64Array(n), h: new Float64Array(n), l: new Float64Array(n), c: new Float64Array(n), v: new Float64Array(n), weekly: S.step >= 604800, sec: ivSec(L.iv) };
-  S.bars.forEach((b, i) => { d.t[i] = b.time; d.o[i] = b.open; d.h[i] = b.high; d.l[i] = b.low; d.c[i] = b.close; d.v[i] = b.volume || 0; });
+  const n = S.bars.length, d = { t: new Float64Array(n), o: new Float64Array(n), h: new Float64Array(n), l: new Float64Array(n), c: new Float64Array(n), v: new Float64Array(n), b: new Float64Array(n), weekly: S.step >= 604800, sec: ivSec(L.iv) };
+  S.bars.forEach((b, i) => { d.t[i] = b.time; d.o[i] = b.open; d.h[i] = b.high; d.l[i] = b.low; d.c[i] = b.close; d.v[i] = b.volume || 0; d.b[i] = b.buy ?? NaN; });
   engine.setData(d);
 }
 
@@ -472,7 +474,7 @@ let tickDirty = null;
 function onLiveTick(t) {
   if (!S.builder || !S.bars.length || !(t?.last > 0)) return; // a tick without a price must never become a bar
   S.lastQuote = t; trade?.onQuote({ ...t, symbol: L.sym }); book?.onTick({ ...t, symbol: L.sym });
-  const prevN = S.bars.length, { isNew } = S.builder.add(t.time, t.last, t.size || 0);
+  const prevN = S.bars.length, { isNew } = S.builder.add(t.time, t.last, t.size || 0, t.buyVol);
   let gap = false;
   if (isNew) { const n = S.bars.length; S.idx.set(S.bars[n - 1].time, n - 1); gap = n > 1 && S.bars[n - 1].time - S.bars[n - 2].time > ivSec(L.iv) * 1.5 && ivSec(L.iv) < 86400; }
   // after a gap (reconnect, market closed) redraw everything instead of patching the tail
@@ -972,6 +974,9 @@ function boot() {
     eurOf: (x, c) => (c === 'EUR' ? x : /^(USD|USDT|USDC|FDUSD)$/.test(c) ? x * usdEurSync() : null),
     prefill: (o) => { trade.prefill(o); toggleWatch(true); toast(`${o.side === 'buy' ? 'Buy' : 'Sell'} limit @ ${o.price} — set the size and send`); }, myOrders: (sym) => trade.myOrders(sym) });
   $('#bookBtn').onclick = () => book.toggle(); book.init();
+  orderflow = createOrderflow({ h, fmt, toast, getL: () => L, getS: () => S, saveLayout, api, server: !!SERVER, timeToLogical, ivSec, restyle: rebuildMainSeries, addStudy: (id) => { if (!L.studies.some((x) => x.id === id)) addStudy(id); } });
+  orderflow.onMainSeries(mainSeries); if (orderflow.dims()) rebuildMainSeries();
+  $('#flowBtn').onclick = (e) => orderflow.openMenu(e.currentTarget);
   if (SERVER) { $('#replayBtn').style.display = ''; $('#replayBtn').onclick = openTickReplay; }
   if (L.src === 'csv') { L.src = 'demo'; L.sym = 'AAPL'; L.iv = '1d'; }
   if (SERVER) { const map = (w) => w.src === 'bn' ? { src: 'nec', sym: 'BINANCE:' + w.sym } : w.src === 'td' ? { src: 'nec', sym: 'TD:' + w.sym } : w.src === 'sim' || w.src === 'dx' ? { ...w, src: 'nec' } : w; Object.assign(L, map(L)); L.watch = L.watch.map(map); }
@@ -980,4 +985,4 @@ function boot() {
   $('#chart').addEventListener('pointerup', () => setTimeout(positionLegends, 30));
 }
 boot();
-window.NEC = { L, S, engine, live: onLiveBar, tick: onLiveTick, get trade() { return trade; }, get book() { return book; }, get chart() { return chart; }, addStudy, removeStudy, load, setTool };
+window.NEC = { L, S, engine, live: onLiveBar, tick: onLiveTick, get trade() { return trade; }, get book() { return book; }, get orderflow() { return orderflow; }, get chart() { return chart; }, addStudy, removeStudy, load, setTool };

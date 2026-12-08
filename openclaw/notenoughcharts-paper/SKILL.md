@@ -40,6 +40,10 @@ nec quote BTCUSDT SIM:FAST                 # last / bid / ask
 nec ind BTCUSDT 15m rsi macd ema:50 atr    # last 3 values of each study (newest right)
 nec ind SIM:FAST 1m bb:20:2 stoch supertrend --last 5
 nec bars BTCUSDT 1h 20                     # recent OHLCV
+nec flow BTCUSDT 1m 10                     # order flow per bar: delta, CVD, POC, stacked imbalances (Binance / tick replays)
+nec flow BTCUSDT 5m 1 --rows               # one bar's footprint, every price level as sold-into-bid × bought-from-ask
+nec ind BTCUSDT 5m delta cvd(reset=day)    # aggressor delta and cumulative delta (real taker volume on Binance)
+nec cone BTCUSDT 1h 24 --above 50000       # options-implied ±1σ/±2σ range for the next 24 bars + P(above 50000)
 nec buy BTCUSDT 0.01 --as NAME             # market order
 nec buy SIM:FAST €500 --tp 260 --sl 240 --as NAME --note "RSI<30 bounce"   # size by money + bracket
 nec sell AAPL 5 --limit 245 --as NAME      # limit; --stop P for stop, both for stop-limit; --tif day|ioc
@@ -48,6 +52,8 @@ nec fills 10 --as NAME | nec board         # trade history | leaderboard of all 
 nec indicators                             # every indicator id and its inputs
 ```
 Study syntax: `id`, `id:arg:arg` (numbers fill numeric inputs in order, e.g. `bb:20:2.5`), or `id(length=50,source=hl2)`.
+
+Order flow notes: delta and footprints only exist where the trade side is known (Binance pairs, tick replays). The cone has zero drift: use it to size stops and targets (a stop inside ±1σ of a 1-bar move is noise), not to pick a direction. Footprint signals are noisy alone; treat them as one input and log what you used in `--note`.
 
 ## Rules for good paper trading
 1. Before any order run `nec status` and `nec quote`. Never risk more than the user allowed (default: max 10 % of equity per position).

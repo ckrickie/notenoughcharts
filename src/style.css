@@ -175,3 +175,12 @@ details.csv summary { cursor: pointer; color: var(--muted); margin-bottom: 8px; 
   .sheet { width: 100vw !important; max-height: 90vh; border-radius: 12px 12px 0 0; align-self: flex-end; }
   .modal { align-items: flex-end; }
 }
+/* order flow */
+#ofStatus { position: absolute; left: 44px; bottom: 30px; z-index: 5; max-width: calc(100% - 90px); font-size: 11px; color: var(--muted); background: color-mix(in srgb, var(--bg) 80%, transparent); padding: 2px 6px; border-radius: 4px; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.of-menu { position: fixed; z-index: 50; width: 330px; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+.of-head { display: flex; flex-direction: column; padding: 2px 4px 6px; border-bottom: 1px solid var(--line); margin-bottom: 2px; }
+.of-row { display: flex; gap: 8px; align-items: flex-start; padding: 5px 4px; border-radius: 6px; cursor: pointer; }
+.of-row:hover { background: var(--hover, rgba(127,127,127,.1)); }
+.of-row input { margin-top: 3px; }
+.of-set { display: flex; gap: 10px; flex-wrap: wrap; padding: 6px 4px; font-size: 12px; align-items: center; border-top: 1px solid var(--line); }
+.of-set select, .of-set input { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }

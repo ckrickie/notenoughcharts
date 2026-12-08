@@ -16,7 +16,7 @@ self.onmessage = (e) => {
       } catch (err) { results.push({ uid: job.uid, error: String(err.message || err) }); }
     }
     // never transfer the shared input arrays (e.g. Volume returns D.v itself)
-    const inputs = new Set(['t', 'o', 'h', 'l', 'c', 'v'].map((k) => data[k].buffer));
+    const inputs = new Set(['t', 'o', 'h', 'l', 'c', 'v', 'b'].filter((k) => data[k]).map((k) => data[k].buffer));
     self.postMessage({ type: 'res', ver, seq: m.seq, results }, transfer.filter((b) => !inputs.has(b)));
   }
 };

@@ -75,7 +75,7 @@ const binance = {
     const d = await getJSON(BN + 'klines?symbol=' + s + '&interval=' + iv + '&limit=1000' + (before ? '&endTime=' + (before * 1000 - 1) : ''));
     if (!Array.isArray(d)) throw new Error('Binance: ' + (d.msg || 'unknown symbol ' + s));
     const q = s.match(/(USDT|USDC|FDUSD|EUR|BTC|ETH|BNB|TRY|BRL|JPY)$/)[1];
-    return { bars: d.map((k) => ({ time: k[0] / 1000, open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5] })), meta: { currency: /USD/.test(q) ? 'USD' : q, exchange: 'Binance', name: s }, sym: s };
+    return { bars: d.map((k) => ({ time: k[0] / 1000, open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5], buy: +k[9] })), meta: { currency: /USD/.test(q) ? 'USD' : q, exchange: 'Binance', name: s }, sym: s };
   },
   _list: null,
   async search(q) {
@@ -89,7 +89,7 @@ const binance = {
     let ws, closed = false, retry = 0;
     const open = () => {
       ws = new WebSocket('wss://data-stream.binance.vision/ws/' + this.norm(sym).toLowerCase() + '@kline_' + iv);
-      ws.onmessage = (e) => { retry = 0; const k = JSON.parse(e.data).k; if (k) onBar({ time: k.t / 1000, open: +k.o, high: +k.h, low: +k.l, close: +k.c, volume: +k.v }, { symbol: this.norm(sym), time: k.T / 1000, last: +k.c, bid: +k.c, ask: +k.c, ccy: 'USD' }); };
+      ws.onmessage = (e) => { retry = 0; const k = JSON.parse(e.data).k; if (k) onBar({ time: k.t / 1000, open: +k.o, high: +k.h, low: +k.l, close: +k.c, volume: +k.v, buy: +k.V }, { symbol: this.norm(sym), time: k.T / 1000, last: +k.c, bid: +k.c, ask: +k.c, ccy: 'USD' }); };
       ws.onclose = () => { if (!closed && retry < 8) setTimeout(open, 1000 * 2 ** retry++); };
     };
     try { open(); } catch (e) { return () => {}; }
@@ -217,7 +217,7 @@ const nec = {
   stream(sym, iv, onBar, onTick) {
     this.es?.close();
     const es = this.es = new EventSource(SERVER + '/api/stream?accounts=*&hz=30&symbols=' + encodeURIComponent(sym));
-    es.addEventListener('tick', (e) => { const t = JSON.parse(e.data); onTick({ symbol: t.s, time: t.t, last: t.p, bid: t.b, ask: t.a, size: t.v, delayed: !!t.d, ...(t.bs != null ? { bidSize: t.bs, askSize: t.as } : {}) }); });
+    es.addEventListener('tick', (e) => { const t = JSON.parse(e.data); onTick({ symbol: t.s, time: t.t, last: t.p, bid: t.b, ask: t.a, size: t.v, delayed: !!t.d, ...(t.bv != null ? { buyVol: t.bv } : {}), ...(t.bs != null ? { bidSize: t.bs, askSize: t.as } : {}) }); });
     for (const ev of ['fill', 'order', 'account']) es.addEventListener(ev, (e) => this.handlers[ev]?.(JSON.parse(e.data)));
     return () => { es.close(); if (this.es === es) this.es = null; };
   },

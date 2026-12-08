@@ -8,6 +8,7 @@ import { resample } from '../src/bars.js';
 import { PumpFeed } from './pump.mjs';
 import { AlpacaTicks, previousSession, parseNs } from './ticks.mjs';
 import { TickReplay } from '../src/tickreplay.js';
+import { TradeStore, Footprint, niceRow, atmTermStructure, volAt, realizedVol, lognQuantile, probAbove, deribitBook } from '../src/flow.js';
 import { DexClient, parseDexId, quoteFromPair, NETWORKS as DEX_NETWORKS, BN_MEMES, BN_TAKER_BPS, binanceMemeRows } from '../src/dex.js';
 
 export const IV_SEC = { '1s': 1, '5s': 5, '15s': 15, '1m': 60, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '2h': 7200, '4h': 14400, '1d': 86400, '1w': 604800, '1M': 2592000 };
@@ -105,6 +106,55 @@ export class FeedHub {
     const name = r.src === 'DEX' ? (await this.dex.pair(r.network, r.address).catch(() => null))?.name : undefined;
     return { id: r.id, ccy: this.ccyOf(r), feed: this.feedOf(r), bars: bars.slice(-limit), ...(name ? { name } : {}) };
   }
+  // ---------------------------------------------------------------- order flow for agents
+  /**
+   * Footprint of the last n bars: Binance from REST aggregate trades (exact aggressor side), tick replays from the
+   * Lee-Ready classified tape. Per bar: delta, volume, POC, diagonal imbalances, stacked imbalance zones, rows.
+   */
+  async footprint(input, iv = '1m', { n = 10, row = 0, ratio = 3, rows = true } = {}) {
+    const r = this.resolve(input), sec = IV_SEC[iv]; if (!sec) throw new FeedError('unknown interval ' + iv);
+    if (sec > 4 * 3600) throw new FeedError('footprint: use an interval of 4h or less');
+    n = Math.max(1, Math.min(r.src === 'BINANCE' ? 60 : 300, +n || 10));
+    let F, method, px;
+    if (r.src === 'REPLAY') {
+      const mk = this.market(r.id); if (mk.kind !== 'tick') throw new FeedError('footprint needs a tick replay (REPLAY:SYM_YYYYMMDD_HHMMT) or a Binance pair');
+      px = mk.quote.last; row = +row || niceRow(px * 0.0002, 0.01);
+      const j = mk.footprint(sec, row, n); F = new Footprint(sec, row, ratio).load(j.bars); F.from = -Infinity; method = j.method;
+    } else if (r.src === 'BINANCE') {
+      const end = Date.now(), start = (Math.floor(end / 1000 / sec) - n + 1) * sec * 1000, st = new TradeStore(); let from = null, reqs = 0;
+      const first = await this._json(BN_REST + `aggTrades?symbol=${r.sym}&startTime=${start}&endTime=${Math.min(end, start + 3600e3 - 1)}&limit=1000`); reqs++;
+      if (!Array.isArray(first)) throw new FeedError('Binance: ' + (first.msg || 'no trades'), 502);
+      let page = first;
+      for (;;) {
+        for (const x of page) if (from == null || x.a >= from) st.push(x.T / 1000, +x.p, +x.q, x.m ? -1 : 1);
+        if (page.length < 1000) break; from = page[page.length - 1].a + 1;
+        if (reqs >= 80) throw new FeedError(`footprint: more than 80k trades in ${n} bars — use fewer bars`, 413);
+        page = await this._json(BN_REST + `aggTrades?symbol=${r.sym}&fromId=${from}&limit=1000`); reqs++; if (!Array.isArray(page)) break;
+      }
+      px = st.n ? st.p[st.n - 1] : 0; row = +row || niceRow(px * 0.0002); F = new Footprint(sec, row, ratio).feed(st); F.from = start / 1000; method = 'Binance aggregate trades, exact aggressor side (m = buyer is maker → sell)';
+    } else throw new FeedError('footprint needs trade-level data with aggressor side: a Binance pair (BINANCE:BTCUSDT) or a tick replay', 400);
+    const out = [...F.bars.keys()].sort((a, b) => a - b).slice(-n).map((t) => { const b = F.get(t), s = b.stats, R = (x) => +x.toPrecision(8);
+      return { time: t, complete: t + sec <= Date.now() / 1000 || r.src === 'REPLAY', delta: R(s.delta), volume: R(s.volume), poc: R(s.poc.price), buyImbalances: s.rows.filter((x) => x.buyImb).map((x) => R(x.price)), sellImbalances: s.rows.filter((x) => x.sellImb).map((x) => R(x.price)),
+        stackedBuy: s.stackedBuy, stackedSell: s.stackedSell, ...(rows ? { rows: s.rows.map((x) => [R(x.price), R(x.bid), R(x.ask)]) } : {}) }; });
+    let cvd = 0; for (const b of out) b.cvd = +(cvd += b.delta).toPrecision(8);
+    return { symbol: r.id, interval: iv, row, ratio, method, columns: rows ? ['price', 'sellAggressorVolume (bid)', 'buyAggressorVolume (ask)'] : undefined, bars: out };
+  }
+  /** options-implied (Deribit ATM term structure) or realized cone of possible prices over the next `horizon` bars */
+  async cone(input, iv = '1h', { horizon = 24 } = {}) {
+    const r = this.resolve(input), sec = IV_SEC[iv]; if (!sec) throw new FeedError('unknown interval ' + iv);
+    horizon = Math.max(1, Math.min(2000, +horizon || 24));
+    const h = await this.bars(input, iv, { limit: 300 }), S0 = this.quote(h.id)?.last || h.bars.at(-1)?.close; if (!(S0 > 0)) throw new FeedError('no price for ' + h.id);
+    const base = r.src === 'BINANCE' ? r.sym.replace(/(USDT|USDC|FDUSD|EUR|BTC|ETH|BNB|TRY|BRL|JPY)$/, '') : null, d = base && deribitBook(base);
+    let curve = null, source;
+    if (d) { try { if (!this._dvCache || this._dvCache.k !== d.currency || Date.now() - this._dvCache.at > 60e3) this._dvCache = { k: d.currency, at: Date.now(), j: await this._json(`https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=${d.currency}&kind=option`) }; curve = atmTermStructure(this._dvCache.j.result || [], d.prefix); source = `Deribit ${base} options, ATM implied vol per expiry (total variance interpolated)`; } catch (e) { this.log('deribit', e.message); } }
+    const crypto = ['BINANCE', 'DEX', 'PUMP', 'SIM', 'MEME'].includes(r.src);
+    if (!curve?.length) { const v = realizedVol(h.bars.map((b) => b.close), sec, 0.94, crypto); if (!(v > 0)) throw new FeedError('not enough bars for a volatility estimate'); curve = [{ T: 1, iv: v }]; source = `realized vol (EWMA λ 0.94 of ${h.bars.length} ${iv} bars) — no listed options found`; }
+    const yb = crypto || source.startsWith('Deribit') ? sec / (365 * 86400) : sec >= 86400 ? sec / 86400 / 252 : sec / (252 * 6.5 * 3600);
+    const points = [...new Set([Math.ceil(horizon / 4), Math.ceil(horizon / 2), horizon])].map((k) => { const T = k * yb, s = volAt(curve, T), R = (x) => +x.toPrecision(8);
+      return { bars: k, time: h.bars.at(-1).time + k * sec, sigmaAnnualPct: +(s * 100).toFixed(2), movePct1Sigma: +((Math.exp(s * Math.sqrt(T)) - 1) * 100).toFixed(3), minus2: R(lognQuantile(S0, s, T, -2)), minus1: R(lognQuantile(S0, s, T, -1)), median: R(lognQuantile(S0, s, T, 0)), plus1: R(lognQuantile(S0, s, T, 1)), plus2: R(lognQuantile(S0, s, T, 2)) }; });
+    return { symbol: h.id, interval: iv, price: S0, ccy: h.ccy, source, termStructure: curve.map((x) => ({ ...(x.expiry ? { expiry: new Date(x.expiry).toISOString() } : {}), days: +(x.T * 365).toFixed(2), ivPct: +(x.iv * 100).toFixed(2) })),
+      cone: points, probAbove: (K) => probAbove(S0, K, volAt(curve, horizon * yb), horizon * yb), note: 'zero drift: the cone is how wide the market prices the next move, not which way. ±1σ ≈ 68 %, ±2σ ≈ 95 % under a lognormal model (fat tails make the outer band too narrow).' };
+  }
   async _json(url, opts) {
     let res; try { res = await this.fetch(url, opts); } catch (e) { throw new FeedError('network error reaching ' + new URL(url).host + ': ' + e.message, 502); }
     if (res.status === 429) throw new FeedError('rate limited by ' + new URL(url).host, 429);
@@ -122,7 +172,7 @@ export class FeedHub {
       const d = await this._json(BN_REST + `klines?symbol=${sym}&interval=${iv}&limit=${n}` + (end ? `&endTime=${end}` : ''));
       if (!Array.isArray(d)) throw new FeedError('Binance: ' + (d.msg || 'unknown symbol ' + sym), 404);
       if (!d.length) break;
-      out = d.map((k) => ({ time: k[0] / 1000, open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5] })).concat(out);
+      out = d.map((k) => ({ time: k[0] / 1000, open: +k[1], high: +k[2], low: +k[3], close: +k[4], volume: +k[5], buy: +k[9] })).concat(out);
       end = d[0][0] - 1; if (d.length < n) break;
     }
     const seen = new Map(); for (const b of out) seen.set(b.time, b);
@@ -265,7 +315,7 @@ export class FeedHub {
       ws.onopen = () => { retry = 0; this.log('binance stream open', r.sym); };
       ws.onmessage = (e) => {
         const m = JSON.parse(typeof e.data === 'string' ? e.data : e.data.toString()), d = m.data || m;
-        if (d.e === 'trade') { last = +d.p; this._emit(r.id, { symbol: r.id, time: d.T / 1000, last, bid: bid ?? last, ask: ask ?? last, ccy, size: +d.q, ...fees }); }
+        if (d.e === 'trade') { last = +d.p; this._emit(r.id, { symbol: r.id, time: d.T / 1000, last, bid: bid ?? last, ask: ask ?? last, ccy, size: +d.q, side: d.m ? -1 : 1, ...fees }); }
         else if (d.b) { bid = +d.b; ask = +d.a; if (last == null) last = (bid + ask) / 2; this._emit(r.id, { symbol: r.id, time: Date.now() / 1000, last, bid, ask, ccy, size: 0, ...fees }); }
       };
       ws.onclose = () => { if (!closed) setTimeout(open, Math.min(30000, 1000 * 2 ** retry++)); };
