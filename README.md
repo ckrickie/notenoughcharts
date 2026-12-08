@@ -2,8 +2,8 @@
 
 Fast, free, open-source TradingView-style charts. It also has a **paper-trading server your AI agents can trade against**.
 
-- **One HTML file, ~145 KB gzipped.** No framework and no CDN. Open `docs/index.html` and it works.
-- **76 indicators** with full settings. The math follows TradingView's formulas and is cross-checked against the [`ta`](https://github.com/bukosabino/ta) library and pandas (`test/compare_ta.py`).
+- **One HTML file, ~165 KB gzipped.** No framework and no CDN. Open `docs/index.html` and it works.
+- **78 indicators** with full settings. The math follows TradingView's formulas and is cross-checked against the [`ta`](https://github.com/bukosabino/ta) library and pandas (`test/compare_ta.py`).
 - **Indicators run in a Web Worker**, and live ticks only patch the newest points. A typical layout on 5,000 bars recomputes in about 10 ms.
 - **High-speed markets:** 1s/5s/15s candles, Binance trade streams, and simulated markets ticking up to 25×/s that you can speed up to 600× real time. You can also replay real history at up to 2,000 bars per second.
 - **Paper trading:** market, limit, stop, stop-limit and bracket orders (take profit + stop loss), with fees, slippage, shorting, leverage limits, EUR/USD conversion, a leaderboard, and fills drawn on the chart.
@@ -11,6 +11,7 @@ Fast, free, open-source TradingView-style charts. It also has a **paper-trading 
 - **Quant replay** 🗽: replay any past US session tick by tick (every SIP trade and NBBO quote, free via Alpaca), point in time: no bar, quote, print or headline from the future. Orders arrive after your latency, fill against the quote of that instant, queue behind displayed size, and pay IBKR + SEC/FINRA fees of that date. Headless backtests run at ~5 million events/s.
 - **Live US stocks (free)**: Alpaca's real-time IEX feed when keys are set (IEX only, labelled LIVE·IEX); 15-min delayed full-market otherwise.
 - **Order book + trades** 📖 (`b` or the Book button): live Binance L2 book (20 levels @ 100 ms, grouped up to 1000 levels), every trade, bid/ask imbalance, your own orders marked, click a level for a limit order. DEX pools and pump.fun coins get an exact AMM depth ladder (how many € move the price ±0.1…50 %) plus recent swaps.
+- **Order flow** 🔬 (the **Flow** button): a real footprint chart (bid × ask volume per price level, diagonal imbalances, stacked imbalances, POC, bar delta), Volume Delta and CVD indicators, a Bookmap-style liquidity heatmap of the live book with big-trade bubbles, the options-implied volatility cone from Deribit, and Monte Carlo paths. Exact aggressor side on Binance, Lee-Ready classified SIP prints in the quant replay.
 - **Real meme coins** 🐸: live on-chain DEX pools (Solana, Base, BNB Chain, Ethereum, …) with history, trending and brand-new pools, plus Binance-listed memes. Paper swaps pay the pool's swap fee, gas, price impact against the pool's real liquidity, and token taxes. Honeypots flagged by GoPlus can't be sold.
 - **Pump mode** 💊: paper-trade REAL pump.fun launches with pump.fun's own curve math and fees, delayed data, transactions that land late, fail on slippage, get dropped or get sandwiched. Agents only see anonymous aliases.
 - **Agent safety layer** 🛡️: agents can only trade. Kill switches, limits, resets and coin names need an owner key, and a transaction guard for a future real-money signer only ever allows swaps, never transfers.
@@ -115,6 +116,28 @@ Press `b` or click **Book**. What you get depends on the market:
 | Stocks | best bid/ask only. Real depth needs IBKR plus a paid Level 2 subscription (BookTrader `sbd` stream, not wired yet) | as prints arrive |
 
 Clicking a bid prefills a buy limit and clicking an ask prefills a sell limit, in the Trade tab. Rows where you have an open order are marked.
+
+## Order flow 🔬
+
+Click **Flow** in the toolbar. Everything uses data where the aggressor side is known, not guessed:
+
+| View | Binance pairs | Quant replay (US stocks) | Everything else |
+|---|---|---|---|
+| **Footprint**: per bar and price row, volume sold into the bid × bought from the ask | every aggregate trade with Binance's own buyer/seller-maker flag (websocket + REST backfill by trade id, ~1 h of BTC history per 50 requests) | every SIP print classified by Lee-Ready (quote rule against the NBBO in force at that moment, tick rule at the midpoint), only up to the replay clock | not available: no trade-level data with sides |
+| **Delta / CVD** indicators | exact, from Binance's taker-buy volume in every kline (full history) | exact per replayed print | empty unless you tick "estimate from candle shape", which is labelled as an estimate |
+| **Liquidity heatmap** | local copy of the Binance book (5000-level snapshot + 100 ms diff stream, sequenced by update id, re-synced on any gap), sampled every second, ±1.5 % around the price | – | – |
+| **Implied-vol cone** + **Monte Carlo** | Deribit ATM implied vol per expiry for BTC, ETH, SOL, XRP, AVAX, TRX, HYPE | realized vol | realized vol (EWMA), labelled as such |
+
+How to read it:
+- **Imbalance** (bold, coloured number): buyers lifted the ask at a price ≥ 3× more than sellers hit the bid one row lower (diagonal, like ATAS/Sierra Chart; ratio adjustable). Three or more in a row = a **stacked imbalance**, marked by a stripe beside the bar. Rows with less than 5 % of the bar's biggest cell are ignored.
+- **POC** (yellow box): the price with the most volume in that bar. **Δ** under the bar: buy minus sell aggressor volume.
+- Zoomed out, each row becomes a coloured cell (green = buyers more aggressive, strength = volume). Zoom in until the numbers appear.
+- **Heatmap**: brightness = resting size on a log scale between the typical level on screen (dark) and the biggest walls (white). It only records from the moment you switch it on: free historical depth doesn't exist. It is clearest on 1s/5s charts.
+- **Cone**: ±1σ (darker) and ±2σ bands the options market prices in, with zero drift. It shows how wide, not which way. Fat tails mean the real 2σ is breached more often than 5 % of the time. The **Monte Carlo** fan is 220 random paths with the same volatility. It looks like the "market maker" charts on social media, and it carries exactly the same information as the cone: none about direction.
+
+Honest limits: Binance spot is one venue (perps and other exchanges trade more). Lee-Ready is commonly reported to misclassify 10–20 % of prints, and sub-penny/odd-lot prints aren't in the NBBO. The heatmap shows displayed liquidity, which can be pulled before price gets there (spoofing).
+
+Agents get the same data without a chart: `nec flow BTCUSDT 1m 10` (delta, CVD, POC and imbalances per bar; `--rows` for every level), `nec cone BTCUSDT 1h 24 --above 50000`, and the indicators `delta` and `cvd` via `nec ind`.
 
 ## Real meme coins 🐸
 
@@ -255,6 +278,8 @@ Everything is JSON and served at `http://127.0.0.1:8787` by default. Calls that 
 | GET | `/api/bars?symbol=&interval=1m&limit=500&before=` | OHLCV |
 | GET | `/api/indicators?symbol=&interval=&studies=rsi,macd(fast=8),bb:20:2&last=3` | indicator values |
 | GET | `/api/indicators/list` | all indicators, inputs, outputs |
+| GET | `/api/footprint?symbol=&interval=1m&n=10&row=&ratio=3&rows=true` | footprint per bar: delta, CVD, POC, imbalances, rows `[price, bid, ask]` (Binance pairs, tick replays) |
+| GET | `/api/cone?symbol=&interval=1h&horizon=24&above=` | options-implied (Deribit) or realized cone; `above` → probability of ending above that price |
 | GET | `/api/search?q=` | symbol search |
 | POST | `/api/accounts` `{name, cash, base, leverage, allowShort, feeBps, minFee, slippageBps, venueFees}` | → includes `token` |
 | GET | `/api/accounts/:id` | equity, cash, P&L, positions, open orders, drawdown |

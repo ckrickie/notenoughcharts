@@ -11,6 +11,9 @@ const HELP = `nec — NotEnoughCharts paper trading (no real money)
   nec bars SYM [interval] [n]          OHLCV, default 1h 20
   nec ind SYM [interval] STUDY…        latest indicator values, e.g. nec ind BTCUSDT 15m rsi macd ema:50 bb:20:2
   nec indicators                       list all indicator ids and inputs
+  nec flow SYM [interval] [n]          footprint per bar: delta, CVD, POC, imbalances (Binance pairs, tick replays)
+           [--rows] [--row 5] [--ratio 3]   --rows prints every price level as bid×ask
+  nec cone SYM [interval] [horizon]    options-implied (Deribit) or realized ±1σ/±2σ range [--above PRICE → probability]
   nec search TEXT                      find symbols
   nec account create NAME [--cash 10000] [--base EUR] [--leverage 1] [--no-short] [--fee-bps 5] [--slippage-bps 2]
   nec account use NAME | list | delete NAME | reset [--cash N]
@@ -112,6 +115,19 @@ switch (cmd) {
   case 'bars': {
     const j = await api('GET', `/api/bars?symbol=${encodeURIComponent(pos[1] || die('usage: nec bars SYM [interval] [n]'))}&interval=${pos[2] || '1h'}&limit=${pos[3] || 20}`);
     out(j, `${j.symbol} ${j.interval} (${j.ccy}) time,open,high,low,close,volume\n` + j.bars.map((b) => [time(b.time), n(b.open), n(b.high), n(b.low), n(b.close), Math.round(b.volume)].join(',')).join('\n'));
+    break;
+  }
+  case 'flow': case 'footprint': {
+    const sym = pos[1] || die('usage: nec flow SYM [interval] [n] [--rows] [--row R] [--ratio 3]');
+    const j = await api('GET', `/api/footprint?symbol=${encodeURIComponent(sym)}&interval=${pos[2] || '1m'}&n=${pos[3] || 10}&rows=${!!flags.rows}${flags.row ? '&row=' + flags.row : ''}${flags.ratio ? '&ratio=' + flags.ratio : ''}`);
+    out(j, `${j.symbol} ${j.interval} rows ${j.row} · imbalance ${j.ratio}× · ${j.method}\n` + j.bars.map((b) => `${time(b.time)}${b.complete ? '' : '*'} Δ ${sgn(b.delta)} vol ${n(b.volume)} CVD ${sgn(b.cvd)} POC ${n(b.poc)}${b.stackedBuy.length ? ' STACKED BUY ' + b.stackedBuy.map((z) => n(z[0]) + '–' + n(z[1])).join(',') : ''}${b.stackedSell.length ? ' STACKED SELL ' + b.stackedSell.map((z) => n(z[0]) + '–' + n(z[1])).join(',') : ''} imb buy ${b.buyImbalances.length} sell ${b.sellImbalances.length}`
+      + (b.rows ? '\n' + [...b.rows].reverse().map((r) => `    ${n(r[0]).padStart(12)}  ${n(r[1]).padStart(10)} × ${n(r[2]).padEnd(10)}${r[0] === b.poc ? ' POC' : ''}${b.buyImbalances.includes(r[0]) ? ' buy-imb' : ''}${b.sellImbalances.includes(r[0]) ? ' sell-imb' : ''}`).join('\n') : '')).join('\n') + '\n(* = bar still open; bid = sold into the bid, ask = bought from the ask)');
+    break;
+  }
+  case 'cone': {
+    const sym = pos[1] || die('usage: nec cone SYM [interval] [horizon bars] [--above PRICE]');
+    const j = await api('GET', `/api/cone?symbol=${encodeURIComponent(sym)}&interval=${pos[2] || '1h'}&horizon=${pos[3] || 24}${flags.above ? '&above=' + flags.above : ''}`);
+    out(j, `${j.symbol} ${n(j.price)} ${j.ccy} · ${j.source}\n` + j.cone.map((c) => `+${c.bars} bars (${time(c.time)}): σ ${c.sigmaAnnualPct}%/yr → ±1σ ${c.movePct1Sigma}%  −2σ ${n(c.minus2)}  −1σ ${n(c.minus1)}  +1σ ${n(c.plus1)}  +2σ ${n(c.plus2)}`).join('\n') + (j.probAbovePct != null ? `\nP(above ${flags.above} at the horizon) ≈ ${j.probAbovePct}%` : '') + '\n' + j.note);
     break;
   }
   case 'ind': case 'indicators': {

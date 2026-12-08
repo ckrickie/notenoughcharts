@@ -18,7 +18,7 @@ import { loadSecrets, makeOwnerCheck, shieldPool, shieldDexInfo, shieldSearch } 
 import { PumpVenue } from './pump.mjs';
 import { previousSession } from './ticks.mjs';
 
-const VERSION = '0.7.0';
+const VERSION = '0.8.0';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (name, d) => { const i = process.argv.indexOf('--' + name); return i > 0 ? process.argv[i + 1] : process.env['NEC_' + name.toUpperCase()] ?? d; };
 
@@ -94,11 +94,14 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
       if (!c.symbols.has(t.symbol)) continue;
       const last = c.sent.get(t.symbol) || 0;
       // throttled: keep the newest price but add up the volume, so coalescing never loses traded size
-      if (now - last < c.minGap) { const prev = c.pending.get(t.symbol); c.pending.set(t.symbol, prev ? { ...t, size: (prev.size || 0) + (t.size || 0) } : t); continue; }
+      if (now - last < c.minGap) { const prev = c.pending.get(t.symbol); c.pending.set(t.symbol, prev ? { ...t, size: (prev.size || 0) + (t.size || 0), buyVol: sideKnown(prev) && sideKnown(t) && (prev.size || t.size) && (hasSide(prev) || hasSide(t)) ? bvOf(prev) + bvOf(t) : undefined, side: undefined } : t); continue; }
       c.sent.set(t.symbol, now); c.pending.delete(t.symbol); send(c, 'tick', packTick(t));
     }
   }
-  const packTick = (t) => ({ s: t.symbol, t: t.time, p: t.last, b: t.bid, a: t.ask, v: t.size || 0, ...(t.bidSize != null ? { bs: t.bidSize, as: t.askSize } : {}), ...(t.delayed ? { d: 1 } : {}) });
+  // trade side survives coalescing: a quote-only tick (size 0) carries no side and does not spoil the sum
+  const hasSide = (t) => t.side != null || t.buyVol != null, sideKnown = (t) => hasSide(t) || !t.size;
+  const bvOf = (t) => t.buyVol != null ? t.buyVol : t.side > 0 ? t.size || 0 : 0;
+  const packTick = (t) => ({ s: t.symbol, t: t.time, p: t.last, b: t.bid, a: t.ask, v: t.size || 0, ...(hasSide(t) ? { bv: bvOf(t) } : {}), ...(t.bidSize != null ? { bs: t.bidSize, as: t.askSize } : {}), ...(t.delayed ? { d: 1 } : {}) });
   function send(c, event, data) { try { c.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch (e) {} }
   const flush = setInterval(() => { // deliver coalesced ticks and account snapshots
     const now = Date.now();
@@ -183,6 +186,11 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     ['GET', /^\/api\/dex\/info$/, async (q, b, m, tok, ctx) => { const d = await hub.dexInfo(q.get('symbol') || q.get('id')); return ctx.owner ? d : shieldDexInfo(d); }],
     // ---- quant replay: past US sessions at tick level, point in time
     ['POST', /^\/api\/quant\/replay$/, async (q, b) => hub.startTickReplay({ symbol: b.symbol, date: b.date, from: b.from, to: b.to, speed: b.speed ?? 1, latencyMs: b.latencyMs ?? 150, jitterMs: b.jitterMs ?? 60, commission: b.commission, paused: !!b.paused, startAt: b.startAt })],
+    ['GET', /^\/api\/footprint$/, (q) => hub.footprint(q.get('symbol'), q.get('interval') || '1m', { n: q.get('n'), row: q.get('row'), ratio: Math.max(1.5, +q.get('ratio') || 3), rows: q.get('rows') !== 'false' })],
+    ['GET', /^\/api\/cone$/, async (q) => { const c = await hub.cone(q.get('symbol'), q.get('interval') || '1h', { horizon: q.get('horizon') }); const K = +q.get('above'); const out = { ...c }; delete out.probAbove; if (K > 0) out.probAbovePct = +(c.probAbove(K) * 100).toFixed(2); return out; }],
+    ['GET', /^\/api\/quant\/footprint$/, (q) => { const mk = hub.market(hub.resolve(q.get('symbol')).id); if (mk.kind !== 'tick') throw new FeedError('footprint needs a tick replay (trades with sides)');
+      const sec = Math.max(1, Math.min(86400, +q.get('sec') || 60)), row = Math.max(0.0001, +q.get('row') || 0.01), n = Math.max(1, Math.min(500, +q.get('n') || 120));
+      return { asOf: mk.clock, ...mk.footprint(sec, row, n) }; }],
     ['GET', /^\/api\/quant\/(news|tape|info)$/, (q, b, m) => { const mk = hub.market(hub.resolve(q.get('symbol')).id); if (mk.kind !== 'tick') throw new FeedError('not a tick replay'); return m[1] === 'news' ? { asOf: mk.clock, news: mk.news() } : m[1] === 'tape' ? { asOf: mk.clock, quote: mk.quote, trades: mk.tape(Math.min(500, +q.get('n') || 50)) } : mk.info(); }],
     ['GET', /^\/api\/quant\/data$/, async (q) => hub.tickData(q.get('symbol'), q.get('date'), q.get('from') || '09:25', q.get('to') || '10:30')],
     ['GET', /^\/api\/quant\/status$/, () => ({ alpaca: hub.ticks.configured ? 'keys set' : 'missing: set ALPACA_KEY_ID / ALPACA_SECRET_KEY (free account at alpaca.markets)', defaultDate: previousSession(), note: 'Free plan: full SIP trades + quotes older than 15 minutes.' })],
@@ -281,7 +289,7 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     const live = hub.quote(h.id); const bars = h.bars.slice();
     if (live && bars.length && live.time >= bars[bars.length - 1].time) { const b = bars[bars.length - 1]; bars[bars.length - 1] = { ...b, close: live.last, high: Math.max(b.high, live.last), low: Math.min(b.low, live.last) }; }
     const n = bars.length, A = (k) => Float64Array.from(bars, (b) => b[k]);
-    const d = { t: A('time'), o: A('open'), h: A('high'), l: A('low'), c: A('close'), v: A('volume'), sec: IV_SEC[iv], weekly: IV_SEC[iv] >= 604800 };
+    const d = { t: A('time'), o: A('open'), h: A('high'), l: A('low'), c: A('close'), v: A('volume'), b: Float64Array.from(bars, (x) => x.buy ?? NaN), sec: IV_SEC[iv], weekly: IV_SEC[iv] >= 604800 };
     const studies = specs.map((spec) => {
       try {
         const { id, params } = parseSpec(spec); const r = run(id, d, params);

@@ -37,7 +37,9 @@ export class TickReplay {
     Object.assign(this, { symbol, data, speed, latencyMs, jitterMs, onFill, onOrder, kind: 'tick' });
     this.comm = COMMISSIONS[commission] || COMMISSIONS['ibkr-fixed']; this.commName = commission; this.fees = usRegFees(data.date); this.rng = mkRng(seed);
     this.ccy = 'USD'; this.paused = false; this.i = 0; this.j = 0; this.clock = startAt ?? data.start; this.end = data.end;
-    this.nbbo = { bid: 0, bs: 0, ask: 0, as: 0, t: 0 }; this.last = null; this.secBars = []; this.orders = new Map(); this.seq = 0; this.stepVol = 0; this.prints = 0;
+    this.nbbo = { bid: 0, bs: 0, ask: 0, as: 0, t: 0 }; this.last = null; this.secBars = []; this.orders = new Map(); this.seq = 0; this.stepVol = 0; this.stepBuy = 0; this.prints = 0;
+    // aggressor side of every print (Lee-Ready: quote rule vs the NBBO in force, tick rule at the midpoint): +1 buy, -1 sell, 0 unknown
+    this.sides = new Int8Array(data.trades.length); this._tickDir = 0; this._lastPx = null;
     this._tick = null; this.lastEmit = null;
     // warm up: everything before the replay clock happened already (opening auction context etc.)
     if (this.clock > data.start) this.advanceTo(this.clock, true); else this.advanceTo(data.start - 1, true);
@@ -70,7 +72,7 @@ export class TickReplay {
   step(realDt) {
     if (this.paused || this.clock >= this.end) return;
     this.advanceTo(this.clock + realDt * 1000 * this.speed);
-    if (this._tick && this.quote.last > 0 && (this.stepVol || !this.lastEmit || this.lastEmit.bid !== this.nbbo.bid || this.lastEmit.ask !== this.nbbo.ask)) { const q = this.quote; q.size = this.stepVol; this.stepVol = 0; this.lastEmit = q; this._tick(q); }
+    if (this._tick && this.quote.last > 0 && (this.stepVol || !this.lastEmit || this.lastEmit.bid !== this.nbbo.bid || this.lastEmit.ask !== this.nbbo.ask)) { const q = this.quote; q.size = this.stepVol; q.buyVol = this.stepBuy; this.stepVol = 0; this.stepBuy = 0; this.lastEmit = q; this._tick(q); }
   }
   onTick(fn) { this._tick = fn; }
   set({ speed, paused } = {}) { if (speed != null) this.speed = Math.max(0.1, Math.min(10000, +speed)); if (paused != null) this.paused = !!paused; return this.info(); }
@@ -101,12 +103,40 @@ export class TickReplay {
     for (const o of this.orders.values()) if (o.state === 'live') this._onBook(o);
   }
   _trade(tr, silent) {
-    const [t, p, s, , cond] = tr, reg = regular(cond);
+    const [t, p, s, , cond] = tr, reg = regular(cond), side = this._classify(p, reg), buy = side > 0 ? s : 0;
+    this.sides[this.i - 1] = side;
     if (reg) { this.last = { p, s, t }; const sb = Math.floor(t / 1000), b = this.secBars[this.secBars.length - 1];
-      if (b && b.time === sb) { b.high = Math.max(b.high, p); b.low = Math.min(b.low, p); b.close = p; b.volume += s; } else this.secBars.push({ time: sb, open: p, high: p, low: p, close: p, volume: s }); }
-    this.stepVol += s; this.prints++;
+      if (b && b.time === sb) { b.high = Math.max(b.high, p); b.low = Math.min(b.low, p); b.close = p; b.volume += s; b.buy += buy; } else this.secBars.push({ time: sb, open: p, high: p, low: p, close: p, volume: s, buy }); }
+    this.stepVol += s; this.stepBuy += buy; this.prints++;
     if (silent) return;
     for (const o of [...this.orders.values()]) if (o.state === 'live' || o.state === 'armed') this._onPrint(o, p, s, reg);
+  }
+  /** Lee-Ready with the quote in force at the print (no lookahead) */
+  _classify(p, reg) {
+    if (!reg) return 0; // odd-lot averages, derivatively priced, out-of-sequence prints: price is not a live aggression
+    if (this._lastPx != null && p !== this._lastPx) this._tickDir = p > this._lastPx ? 1 : -1;
+    this._lastPx = p;
+    const { bid, ask } = this.nbbo;
+    if (bid > 0 && ask > 0 && ask >= bid) { const mid = (bid + ask) / 2; if (p > mid) return 1; if (p < mid) return -1; }
+    return this._tickDir;
+  }
+  /**
+   * Footprint of the played part of the session: per bar of `sec` seconds, volume by price row (`row` dollars) split into
+   * bid (sell aggressor) and ask (buy aggressor). Only prints up to the replay clock; unclassified prints are skipped.
+   */
+  footprint(sec = 60, row = 0.01, n = 120) {
+    const T = this.data.trades, end = this.i; if (!end) return { bars: [], row, sec };
+    const lastT = T[end - 1][0] / 1000, from = (Math.floor(lastT / sec) - n + 1) * sec * 1000;
+    let lo = 0, hi = end; while (lo < hi) { const m = (lo + hi) >> 1; if (T[m][0] < from) lo = m + 1; else hi = m; }
+    const map = new Map();
+    for (let k = lo; k < end; k++) {
+      const side = this.sides[k]; if (!side) continue;
+      const [t, p, s] = T[k], bt = Math.floor(t / 1000 / sec) * sec, r = Math.round(Math.floor(p / row + 1e-9) * row * 1e6) / 1e6;
+      let b = map.get(bt); if (!b) map.set(bt, (b = new Map()));
+      let c = b.get(r); if (!c) b.set(r, (c = [0, 0])); c[side > 0 ? 1 : 0] += s;
+    }
+    const bars = [...map].sort((a, b) => a[0] - b[0]).map(([time, m]) => ({ time, rows: [...m].sort((a, b) => a[0] - b[0]).map(([p, c]) => [p, c[0], c[1]]) }));
+    return { bars, row, sec, method: 'Lee-Ready (quote rule vs NBBO in force, tick rule at the midpoint)' };
   }
   // ---------------------------------------------------------------- orders
   /** o: {side, qty, type: market|limit|stop, limit, stop, tp, sl, tag} → returns the order record */

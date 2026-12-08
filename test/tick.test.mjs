@@ -88,7 +88,9 @@ test('no lookahead: everything visible at time T equals the data truncated at T'
     const T = d.start + frac * (d.end - d.start); m.advanceTo(T);
     const cut = d.trades.filter((t) => t[0] <= T), regular = cut.filter((t) => !/[WZ479PCNRHMQVBG]/.test(t[4]));
     const secBars = []; for (const [t, p, s] of regular) { const b = secBars.at(-1), k = Math.floor(t / 1000); if (b && b.time === k) { b.high = Math.max(b.high, p); b.low = Math.min(b.low, p); b.close = p; b.volume += s; } else secBars.push({ time: k, open: p, high: p, low: p, close: p, volume: s }); }
-    assert.deepEqual(m.bars(5, 1e6).filter((b) => b.time >= d.start / 1000), resample(secBars, 5), 'bars at ' + frac);
+    const got = m.bars(5, 1e6).filter((b) => b.time >= d.start / 1000);
+    assert.deepEqual(got.map(({ buy, ...b }) => b), resample(secBars, 5), 'bars at ' + frac);
+    assert.ok(got.every((b) => b.buy >= 0 && b.buy <= b.volume), 'aggressor-buy volume within the bar volume');
     assert.ok(m.bars(60, 1e6).every((b) => b.time <= T / 1000));
     const lastQ = d.quotes.filter((q) => q[0] <= T).at(-1); assert.equal(m.quote.bid, lastQ[1]); assert.equal(m.quote.ask, lastQ[3]);
     assert.equal(m.tape(1)[0].t, cut.at(-1)[0] / 1000); assert.ok(m.news().every((n) => n.time <= T));
@@ -149,6 +151,13 @@ test('server: replay a session, trade it with latency, everything point in time'
     const market = srv.hub.markets.get(rp.id); market.advanceTo(SYN.start + 30000);
     const bars = (await call('GET', `/api/bars?symbol=${rp.id}&interval=1m&limit=5000`)).body.bars; assert.ok(bars.at(-1).time * 1000 <= market.clock, 'no bar from the future');
     assert.equal((await call('GET', `/api/quant/news?symbol=${rp.id}`)).body.news.length, 0, 'headline at 09:31 not visible at 09:30:30');
+    // order flow for agents: footprint from Lee-Ready sides, only up to the replay clock; delta indicator agrees
+    const fp = (await call('GET', `/api/footprint?symbol=${rp.id}&interval=1m&n=5&row=0.05`)).body;
+    assert.ok(fp.bars.length >= 1 && fp.bars.every((b) => b.time * 1000 <= market.clock), 'footprint has no future bar');
+    const vol = fp.bars.reduce((s, b) => s + b.rows.reduce((t, r) => t + r[1] + r[2], 0), 0); assert.ok(vol > 0 && fp.method.startsWith('Lee-Ready'));
+    const dl = (await call('GET', `/api/indicators?symbol=${rp.id}&interval=1m&studies=delta&last=1`)).body.studies[0].outputs.v[0];
+    assert.ok(Math.abs(dl - fp.bars.at(-1).delta) < 1e-6, `delta indicator ${dl} = footprint delta ${fp.bars.at(-1).delta}`);
+    const cone = (await call('GET', `/api/cone?symbol=${rp.id}&interval=1m&horizon=10`)).body; assert.match(cone.source, /realized/); assert.ok(cone.cone.at(-1).plus1 > cone.cone.at(-1).minus1);
     const a = (await call('POST', '/api/accounts', { name: 'quant', cash: 100000 })).body;
     const o = (await call('POST', `/api/accounts/${a.id}/orders`, { symbol: rp.id, side: 'buy', qty: 50 }, a.token)).body; assert.equal(o.status, 'submitted');
     market.advanceTo(market.clock + 150); assert.equal((await call('GET', `/api/accounts/${a.id}/orders/${o.id}`)).body.status, 'submitted', 'still in flight after 150 ms');

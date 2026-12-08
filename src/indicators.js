@@ -571,6 +571,28 @@ export const INDICATORS = [
     inputs: [], outputs: [{ k: 'v', label: 'OBV', color: '#2196f3', w: 1.5, fmt: 'volume' }],
     calc(D) { const o = F(D.c.length); o[0] = 0; for (let i = 1; i < D.c.length; i++) o[i] = o[i - 1] + Math.sign(D.c[i] - D.c[i - 1]) * D.v[i]; return { v: o }; },
   },
+  // order flow: real aggressor volume where the feed has it (Binance taker-buy volume, classified tape prints)
+  {
+    id: 'delta', name: 'Volume Delta (buy − sell aggressor)', short: 'Delta', cat: 'Volume',
+    inputs: [{ k: 'estimate', label: 'Estimate from candle shape where the trade side is unknown', t: 'bool', d: false }],
+    outputs: [{ k: 'v', label: 'Delta', color: '#26a69a', type: 'hist', scheme: 'sign', fmt: 'volume' }],
+    levels: [0],
+    calc(D, p) { return { v: barDelta(D, p.estimate) }; },
+  },
+  {
+    id: 'cvd', name: 'Cumulative Volume Delta', short: 'CVD', cat: 'Volume',
+    inputs: [{ k: 'reset', label: 'Reset', t: 'select', d: 'none', opts: ['none', 'day', 'week'] }, { k: 'estimate', label: 'Estimate from candle shape where the trade side is unknown', t: 'bool', d: false }],
+    outputs: [{ k: 'v', label: 'CVD', color: '#00bcd4', w: 1.5, fmt: 'volume' }],
+    calc(D, p) {
+      const d = barDelta(D, p.estimate), o = F(d.length); let s = 0, key = null;
+      for (let i = 0; i < d.length; i++) {
+        const k = p.reset === 'day' ? Math.floor(D.t[i] / 86400) : p.reset === 'week' ? Math.floor((D.t[i] / 86400 + 3) / 7) : 0;
+        if (k !== key) { key = k; s = 0; }
+        if (isNum(d[i])) { s += d[i]; o[i] = s; }
+      }
+      return { v: o };
+    },
+  },
   {
     id: 'adl', name: 'Accumulation/Distribution', short: 'A/D', cat: 'Volume',
     inputs: [], outputs: [{ k: 'v', label: 'A/D', color: '#999915', w: 1.5, fmt: 'volume' }],
@@ -809,6 +831,17 @@ function mfv(D) {
     const h = D.h[i], l = D.l[i];
     return (c === h && c === l) || h === l ? 0 : ((2 * c - l - h) / (h - l)) * D.v[i];
   });
+}
+
+/** per-bar delta: 2·buy − volume when the aggressor split is known; otherwise NaN, or a close-location estimate if asked */
+export function barDelta(D, estimate = false) {
+  const n = D.c.length, o = F(n), B = D.b;
+  for (let i = 0; i < n; i++) {
+    const b = B ? B[i] : NaN;
+    if (isNum(b)) o[i] = 2 * b - D.v[i];
+    else if (estimate) { const r = D.h[i] - D.l[i]; o[i] = r > 0 ? D.v[i] * (2 * (D.c[i] - D.l[i]) / r - 1) : 0; }
+  }
+  return o;
 }
 
 export const BY_ID = Object.fromEntries(INDICATORS.map((d) => [d.id, d]));

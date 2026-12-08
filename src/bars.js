@@ -12,8 +12,8 @@ export function resample(bars, sec) {
   const out = []; let cur = null;
   for (const b of bars) {
     const k = bucket(b.time, sec);
-    if (!cur || k !== cur.time) { if (cur) out.push(cur); cur = { time: k, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume || 0 }; }
-    else { if (b.high > cur.high) cur.high = b.high; if (b.low < cur.low) cur.low = b.low; cur.close = b.close; cur.volume += b.volume || 0; }
+    if (!cur || k !== cur.time) { if (cur) out.push(cur); cur = { time: k, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume || 0 }; if (b.buy != null) cur.buy = b.buy; }
+    else { if (b.high > cur.high) cur.high = b.high; if (b.low < cur.low) cur.low = b.low; cur.close = b.close; cur.volume += b.volume || 0; if (b.buy != null) cur.buy = (cur.buy || 0) + b.buy; }
   }
   if (cur) out.push(cur);
   return out;
@@ -23,16 +23,18 @@ export function resample(bars, sec) {
 export class BarBuilder {
   constructor(sec, max = 5000, seed = []) { this.sec = sec; this.max = max; this.list = seed.slice(-max); }
   /** Returns {bar, isNew}. Ticks older than the current bar are ignored. */
-  add(time, price, size = 0) {
+  /** buyVol: aggressive-buy part of size when the trade side is known (bar.buy only exists then). */
+  add(time, price, size = 0, buyVol) {
     const k = bucket(time, this.sec), last = this.list[this.list.length - 1];
     if (last && k < last.time) return { bar: last, isNew: false };
     if (!last || k > last.time) {
       const bar = { time: k, open: price, high: price, low: price, close: price, volume: size };
+      if (buyVol != null) bar.buy = buyVol;
       this.list.push(bar); if (this.list.length > this.max) this.list.splice(0, this.list.length - this.max);
       return { bar, isNew: true };
     }
     if (price > last.high) last.high = price; if (price < last.low) last.low = price;
-    last.close = price; last.volume += size;
+    last.close = price; last.volume += size; if (buyVol != null) last.buy = (last.buy || 0) + buyVol;
     return { bar: last, isNew: false };
   }
   /** Merge a completed/partial bar (e.g. from an exchange kline stream). */
