@@ -92,7 +92,11 @@ export class TickReplay {
     const live = this.secBars.length ? (sec === 1 ? this.secBars : resample(this.secBars, sec)) : [];
     // earlier sessions (raw 1m bars, all before the replay start) give context; sub-minute charts get them as-is
     const hist = sec <= 60 ? this.data.bars : resample(this.data.bars, sec), first = live[0]?.time ?? Infinity;
-    return hist.filter((b) => b.time < first).concat(live).slice(-limit);
+    const bars = hist.filter((b) => b.time < first).concat(live).slice(-limit);
+    // Only the active one-second candle is updated in place by the next print.
+    // A saved strategy snapshot must keep the values it saw at this clock.
+    if (sec === 1 && live.length) bars[bars.length - 1] = { ...bars.at(-1) };
+    return bars;
   }
   news() { return (this.data.news || []).filter((n) => n.time <= this.clock); }
   tape(n = 50) { const out = []; for (let k = this.i - 1; k >= 0 && out.length < n; k--) { const t = this.data.trades[k]; out.push({ t: t[0] / 1000, p: t[1], q: t[2], x: t[3], c: t[4] }); } return out; }
