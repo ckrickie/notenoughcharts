@@ -35,17 +35,15 @@ const study = (id, params = {}) => ({ uid: newUid(), id, params: Object.assign(d
 const DEFAULT_SETTINGS = {
   theme: 'dark', up: '#089981', down: '#f23645', grid: true, magnet: false, tz: 'exchange', priceLine: true, rightOffset: 6, scale: 'normal', legendValues: true,
 };
-const DEFAULT_LAYOUT = () => SERVER ? {
-  src: 'nec', sym: 'BINANCE:BTCUSDT', iv: '1m', type: 'candles',
-  studies: [study('vol'), study('ema', { length: 20 }), study('ema', { length: 50 }), study('rsi')],
-  watch: ['BINANCE:BTCUSDT', 'BINANCE:ETHUSDT', 'SIM:FAST', 'SIM:CRASH', 'SIM:MEME', 'STOOQ:AMD.US', 'STOOQ:BABA.US', 'STOOQ:ACMR.US', 'STOOQ:TCEHY.US', 'STOOQ:VOW3.DE', 'STOOQ:4751.JP'].map((sym) => ({ src: 'nec', sym })),
+const DEFAULT_LAYOUT = () => ({
+  ...(SERVER ? { src: 'nec', sym: 'SIM:FAST', iv: '1m' } : { src: 'demo', sym: 'AAPL', iv: '1d' }),
+  type: 'candles',
+  studies: [study('vol'), study('ema', { length: 20 }), { ...study('ema', { length: 50 }), styles: { v: { color: '#5b8def' } } }, study('rsi')],
+  watch: SERVER
+    ? ['SIM:FAST', 'SIM:CRASH', 'SIM:MEME', 'BINANCE:BTCUSDT', 'BINANCE:ETHUSDT', 'STOOQ:AMD.US', 'STOOQ:BABA.US', 'STOOQ:ACMR.US', 'STOOQ:TCEHY.US', 'STOOQ:VOW3.DE', 'STOOQ:4751.JP'].map((sym) => ({ src: 'nec', sym }))
+    : [{ src: 'demo', sym: 'AAPL' }, { src: 'sim', sym: 'SIM:FAST' }, { src: 'sim', sym: 'SIM:CRASH' }, { src: 'bn', sym: 'BTCUSDT' }, { src: 'bn', sym: 'ETHUSDT' }, { src: 'td', sym: 'AAPL' }, { src: 'td', sym: 'AMD' }],
   settings: { ...DEFAULT_SETTINGS },
-} : {
-  src: 'bn', sym: 'BTCUSDT', iv: '1h', type: 'candles',
-  studies: [study('vol'), study('ema', { length: 20 }), study('ema', { length: 50 }), study('rsi')],
-  watch: [{ src: 'bn', sym: 'BTCUSDT' }, { src: 'bn', sym: 'ETHUSDT' }, { src: 'sim', sym: 'SIM:FAST' }, { src: 'sim', sym: 'SIM:CRASH' }, { src: 'td', sym: 'AAPL' }, { src: 'td', sym: 'AMD' }, { src: 'demo', sym: 'AAPL' }],
-  settings: { ...DEFAULT_SETTINGS },
-};
+});
 let L = store.get(SERVER ? 'layout_srv' : 'layout', null) || DEFAULT_LAYOUT();
 L.settings = Object.assign({ ...DEFAULT_SETTINGS }, L.settings);
 L.studies = (L.studies || []).filter((s) => BY_ID[s.id]);
@@ -426,12 +424,16 @@ function pushEngineData() {
 }
 
 let liveTimer = null;
+// Opening a local chart must not warm remote currency or watchlist feeds.
+const localSymbol = (sym) => /^(SIM|REPLAY|MEME):/.test(sym);
+const localChart = () => ['demo', 'csv', 'sim'].includes(L.src) || (L.src === 'nec' && localSymbol(L.sym));
 async function load(src = L.src, sym = L.sym, iv = L.iv) {
   const P = PROVIDERS[src]; if (!P) return;
   if (P.intervals.length && !P.intervals.includes(iv)) iv = P.intervals.includes('1d') ? '1d' : P.intervals[0];
   const token = ++S.loadToken;
   stopLive(); S.noMore = false;
   L.src = src; L.sym = sym; L.iv = iv; S.lastQuote = null; saveLayout(); renderToolbar();
+  if (!localChart()) usdToEur();
   status('');
   let gotAny = false;
   try {
@@ -452,7 +454,7 @@ async function load(src = L.src, sym = L.sym, iv = L.iv) {
     if (token !== S.loadToken) return;
     if (e instanceof NetworkBlocked) {
       S.blocked = true;
-      if (!gotAny) { toast(inFrame() ? 'Live market data is blocked inside claude.ai, so this is a simulated live market. Open the GitHub Pages version or run the server for real prices.' : 'Could not reach the data service. Showing a simulated market.', 8000); return load('sim', 'SIM:FAST', '1m'); }
+      if (!gotAny) { toast('Could not reach the data service. Showing a simulated market.', 8000); return load('sim', 'SIM:FAST', '1m'); }
       toast('Offline: showing cached data');
     } else if (!gotAny) status(esc(e.message)); else toast(e.message, 5000);
   }
@@ -526,10 +528,12 @@ const dispSym = () => /^PUMP:/.test(L.sym) && S.meta.name && S.meta.name !== L.s
 function renderHeader() {
   const b = S.bars, n = b.length; if (!n) return;
   const last = b[n - 1], prev = b[n - 2] || last, ch = last.close - prev.close, pct = (ch / prev.close) * 100;
-  $('#symBtn').innerHTML = `<b>${esc(dispSym())}</b>`;
-  const feed = S.meta.feed || ({ bn: 'live', dx: 'live', td: 'live', sim: 'simulated', demo: 'eod', csv: 'eod' }[L.src]) || '';
-  $('#lastPx').innerHTML = (feed ? `<span class="feed feed-${feed}" title="${{ live: 'Real-time prices', delayed: 'Prices delayed ~15 minutes (free data)', simulated: 'Simulated market', eod: 'End-of-day / static data', iex: 'Real-time, but IEX only (~2-3 % of volume, IEX spread)', replay: 'Tick replay of a past session: every trade and quote, point in time' }[feed] || ''}">${{ live: 'LIVE', delayed: 'DELAYED', simulated: 'SIM', eod: 'EOD', iex: 'LIVE·IEX', replay: 'REPLAY' }[feed] || feed}</span> ` : '') + `<span>${fmt(last.close)}</span> <span class="${ch >= 0 ? 'up' : 'down'}">${ch >= 0 ? '+' : ''}${fmt(ch)} (${ch >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
-  document.title = `${dispSym()} ${fmt(last.close)} · NotEnoughCharts`;
+  renderSymbol();
+  const feed = S.meta.feed || ({ bn: 'live', dx: 'live', td: 'live', sim: 'simulated', demo: 'demo', csv: 'eod' }[L.src]) || '';
+  const label = { live: 'LIVE', delayed: 'DELAYED', simulated: 'SIM', demo: 'DEMO', eod: 'EOD', iex: 'LIVE·IEX', replay: 'REPLAY' }[feed] || feed;
+  const title = { live: 'Real-time prices', delayed: 'Prices delayed ~15 minutes (free data)', simulated: 'Simulated market', demo: 'Offline sample data', eod: 'End-of-day / static data', iex: 'Real-time, but IEX only (~2-3 % of volume, IEX spread)', replay: 'Tick replay of a past session: every trade and quote, point in time' }[feed] || '';
+  $('#lastPx').innerHTML = (feed ? `<span class="feed feed-${esc(feed)}" title="${title}">${esc(label)}</span> ` : '') + `<span>${fmt(last.close)}</span> <span class="${ch >= 0 ? 'up' : 'down'}">${ch >= 0 ? '+' : ''}${fmt(ch)} (${ch >= 0 ? '+' : ''}${pct.toFixed(2)}%)</span>`;
+  document.title = `${dispSym()} ${fmt(last.close)}${L.src === 'demo' ? ' · Demo' : ''} · NotEnoughCharts`;
 }
 
 function renderLegend() {
@@ -549,7 +553,10 @@ function renderLegend() {
 function legendRow(st) {
   const def = BY_ID[st.id];
   return h('div', { class: 'lg-row' + (st.hidden ? ' off' : ''), 'data-uid': st.uid },
-    h('span', { class: 'lg-name', onclick: (e) => { e.currentTarget.parentNode.classList.toggle('show-act'); } }, studyLabel(st)),
+    h('button', { class: 'lg-name', 'aria-expanded': 'false', onclick: (e) => {
+      const btn = e.currentTarget;
+      btn.setAttribute('aria-expanded', String(btn.parentNode.classList.toggle('show-act')));
+    } }, studyLabel(st)),
     h('span', { class: 'lg-vals', 'data-vals': st.uid }),
     h('span', { class: 'lg-act' },
       h('button', { title: st.hidden ? 'Show' : 'Hide', onclick: () => setStudyHidden(st, !st.hidden), html: st.hidden ? icon.eyeOff : icon.eye }),
@@ -635,12 +642,16 @@ function bindDrawingPointer() {
 }
 function commitDrawing(d) {
   drawings.items.push(d); drawings.preview = null; S.draft = null; drawings.update(); saveDrawings();
-  if (!$('#stickyTool').checked) setTool('cursor');
+  if ($('#stickyTool').getAttribute('aria-pressed') !== 'true') setTool('cursor');
 }
 const saveDrawings = () => store.set(drawKey(), drawings.items);
 function setTool(id) {
   S.tool = id; S.draft = null; if (drawings) { drawings.preview = null; drawings.update(); }
-  document.querySelectorAll('.tool').forEach((b) => b.classList.toggle('on', b.dataset.tool === id));
+  for (const b of document.querySelectorAll('[data-tool]')) {
+    const active = b.dataset.tool === id;
+    b.classList.toggle('on', active);
+    b.setAttribute('aria-pressed', String(active));
+  }
   document.body.classList.toggle('drawing', id !== 'cursor');
   chart?.applyOptions({ handleScroll: id === 'cursor', handleScale: id === 'cursor' });
 }
@@ -653,18 +664,25 @@ const icon = {
   gear: '<svg viewBox="0 0 24 24" width="14" height="14"><path fill="none" stroke="currentColor" stroke-width="1.8" d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/><path fill="none" stroke="currentColor" stroke-width="1.8" d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
   x: '<svg viewBox="0 0 24 24" width="14" height="14"><path stroke="currentColor" stroke-width="2" d="M6 6l12 12M18 6L6 18"/></svg>',
 };
+function renderSymbol() {
+  const name = dispSym(), btn = $('#symBtn');
+  $('b', btn).textContent = name;
+  btn.setAttribute('aria-label', name + ' · Search symbols');
+}
+
 function renderToolbar() {
   renderSimCtl();
   const P = PROVIDERS[L.src];
-  const ivs = $('#ivs'); ivs.innerHTML = '';
+  const ivs = $('#ivs'), refocus = ivs.contains(document.activeElement); ivs.innerHTML = '';
   const allowed = P.intervals.length ? P.intervals : [];
   for (const iv of INTERVALS) {
     if (allowed.length && !allowed.includes(iv.id)) continue;
-    ivs.append(h('button', { class: 'iv' + (iv.id === L.iv ? ' on' : ''), onclick: () => load(L.src, L.sym, iv.id) }, iv.label));
+    ivs.append(h('button', { class: 'iv' + (iv.id === L.iv ? ' on' : ''), 'aria-pressed': String(iv.id === L.iv), onclick: () => load(L.src, L.sym, iv.id) }, iv.label));
   }
   if (!allowed.length) ivs.append(h('span', { class: 'muted small' }, 'CSV'));
+  if (refocus) $('.on', ivs)?.focus();
   $('#typeSel').value = L.type;
-  $('#symBtn').innerHTML = `<b>${esc(dispSym())}</b>`;
+  renderSymbol();
   renderWatch();
 }
 
@@ -698,7 +716,7 @@ setInterval(async () => { // keep the meme stats line fresh
 }, 1000);
 
 // ------------------------------------------------------------------ simulation speed control
-const isSimSym = () => /^(SIM|REPLAY|MEME):/.test(L.sym);
+const isSimSym = () => localSymbol(L.sym);
 async function renderSimCtl() {
   const el = $('#simCtl'); if (!el) return;
   if (!isSimSym() || !PROVIDERS[L.src].control) { el.style.display = 'none'; return; }
@@ -730,17 +748,27 @@ async function openTickReplay() {
     f('Symbol', sym), f('Date', date), f('From (New York)', from), f('To (New York)', to), f('Latency ms', lat), msg, go));
 }
 function modal(title, body, { wide = false, onClose } = {}) {
-  const close = () => { wrap.remove(); onClose?.(); document.removeEventListener('keydown', key); };
-  const key = (e) => { if (e.key === 'Escape') close(); };
-  const wrap = h('div', { class: 'modal', onclick: (e) => { if (e.target === wrap) close(); } },
-    h('div', { class: 'sheet' + (wide ? ' wide' : '') }, h('div', { class: 'sheet-head' }, h('b', {}, title), h('button', { class: 'icon-btn', onclick: close, html: icon.x })), body));
-  document.body.append(wrap); document.addEventListener('keydown', key);
+  const close = () => {
+    if (!wrap.open) return;
+    wrap.close();
+    document.body.append($('#toast'));
+    wrap.remove();
+    onClose?.();
+  };
+  const wrap = h('dialog', { class: 'modal', 'aria-label': title,
+    oncancel: (e) => { e.preventDefault(); close(); },
+    onclick: (e) => { if (e.target === wrap) close(); } },
+    h('div', { class: 'sheet' + (wide ? ' wide' : '') },
+      h('div', { class: 'sheet-head' }, h('b', {}, title), h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: close, html: icon.x })), body),
+    $('#toast'));
+  document.body.append(wrap);
+  wrap.showModal();
   return close;
 }
 
 function openIndicators() {
   const list = h('div', { class: 'ind-list' });
-  const q = h('input', { type: 'search', placeholder: `Search ${INDICATORS.length} indicators`, class: 'search', oninput: () => draw() });
+  const q = h('input', { type: 'search', 'aria-label': 'Search indicators', autofocus: true, placeholder: `Search ${INDICATORS.length} indicators`, class: 'search', oninput: () => draw() });
   const draw = () => {
     const s = q.value.trim().toLowerCase(); list.innerHTML = '';
     const cats = [...new Set(INDICATORS.map((d) => d.cat))];
@@ -754,7 +782,6 @@ function openIndicators() {
     if (!list.children.length) list.append(h('div', { class: 'muted pad' }, 'No match.'));
   };
   draw(); modal('Indicators', h('div', {}, q, list), { wide: true });
-  setTimeout(() => q.focus(), 30);
 }
 
 function openStudySettings(st) {
@@ -788,12 +815,18 @@ function openStudySettings(st) {
   const close = modal(def.name, body);
 }
 
+function selectSymbol(src, sym) {
+  // The simulator only has a week of history. Start it with enough candles for studies.
+  const iv = L.src === 'demo' && /^SIM:/.test(sym) ? '1m' : L.iv;
+  load(src, sym, PROVIDERS[src].intervals.includes(iv) ? iv : '1d');
+}
+
 function openSymbolSearch() {
   const results = h('div', { class: 'sym-list' });
   const key = store.get('tdkey', '');
-  const q = h('input', { type: 'search', placeholder: 'Search symbol (e.g. BTC, AAPL, SAP)', class: 'search', oninput: () => { clearTimeout(t); t = setTimeout(go, 220); } });
+  const q = h('input', { type: 'search', 'aria-label': 'Search symbols', autofocus: true, placeholder: 'Search symbols (e.g. BTC, AAPL, SIM:FAST)', class: 'search', oninput: () => { clearTimeout(t); t = setTimeout(go, 220); } });
   let t, seq = 0;
-  const row = (r) => h('button', { class: 'sym-item', onclick: () => { close(); load(r.src, r.sym, PROVIDERS[r.src].intervals.includes(L.iv) ? L.iv : '1d'); } },
+  const row = (r) => h('button', { class: 'sym-item', onclick: () => { close(); selectSymbol(r.src, r.sym); } },
     h('b', {}, /^DEX:/.test(r.sym) ? (r.name || '').split(' · ')[0] : r.sym), h('span', { class: 'muted small ell' }, /^DEX:/.test(r.sym) ? (r.name || '').split(' · ').slice(1).join(' · ') + ' · ' + r.sym.split(':')[2].slice(0, 6) + '…' : r.name || ''), h('span', { class: 'tag' }, (r.ex || srcTag(r.src)) + (r.type ? ' · ' + r.type : '')));
   const go = async () => {
     const s = q.value.trim(); const my = ++seq; results.innerHTML = '';
@@ -806,7 +839,9 @@ function openSymbolSearch() {
       if (!rs.length) results.append(h('div', { class: 'muted pad' }, 'No results. Type an exact symbol and press Enter (e.g. VOW3.DE, 4751.JP, BTCUSDT, SIM:FAST).'));
       return;
     }
-    const [cr, st, sm, dx] = await Promise.all([PROVIDERS.bn.search(s).catch(() => []), PROVIDERS.td.search(s, key).catch(() => []), PROVIDERS.sim.search(s), s.length >= 2 ? PROVIDERS.dx.search(s) : []]);
+    const [cr, st, sm, dx] = /^SIM:/i.test(s)
+      ? [[], [], await PROVIDERS.sim.search(s), []]
+      : await Promise.all([PROVIDERS.bn.search(s).catch(() => []), PROVIDERS.td.search(s, key).catch(() => []), PROVIDERS.sim.search(s), s.length >= 2 ? PROVIDERS.dx.search(s) : []]);
     if (my !== seq) return; results.innerHTML = '';
     if (sm.length) results.append(h('div', { class: 'cat' }, 'Simulated markets (work offline, high speed)'), ...sm.map(row));
     if (dx.length) results.append(h('div', { class: 'cat' }, 'Meme coins · DEX pools (real, on-chain, deepest first)'), ...dx.map(row));
@@ -814,12 +849,21 @@ function openSymbolSearch() {
     const crypto = cr.length ? [h('div', { class: 'cat' }, 'Crypto · Binance'), ...cr.map(row)] : [];
     const cryptoFirst = cr.length && cr[0].sym.startsWith(s.toUpperCase()) && (!st.length || st[0].type !== 'Common Stock' || cr[0].sym === s.toUpperCase() + 'USDT');
     results.append(...(cryptoFirst ? [...crypto, ...stocks] : [...stocks, ...crypto]));
-    if (!st.length && !cr.length && !sm.length && !dx.length) results.append(h('div', { class: 'muted pad' }, S.blocked ? 'Search needs network access. It is blocked inside claude.ai.' : 'No results. You can also type the exact symbol and press Enter.'));
+    if (!st.length && !cr.length && !sm.length && !dx.length) results.append(h('div', { class: 'muted pad' }, 'No matches. Check your connection or type an exact symbol and press Enter.'));
   };
-  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const raw = q.value.trim(), s = raw.toUpperCase(); if (!s) return; close(); if (/^DEX:/i.test(raw)) return load(SERVER ? 'nec' : 'dx', raw, L.iv); if (SERVER) return load('nec', s, L.iv); if (/^SIM:/.test(s)) return load('sim', s, L.iv); const crypto = /(USDT|USDC|BTC|ETH|EUR)$/.test(s) && s.length > 5; load(crypto ? 'bn' : 'td', s, L.iv); } });
-  const csvFile = h('input', { type: 'file', accept: '.csv,.txt,text/csv', onchange: (e) => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => importCSV(f.name.replace(/\.(csv|txt)$/i, ''), r.result); r.readAsText(f); } });
-  const paste = h('textarea', { placeholder: 'Date,Open,High,Low,Close,Volume\n2026-11-20,352.87,354.34,340.56,342.56,80464200' });
-  const nameIn = h('input', { type: 'text', placeholder: 'Name' });
+  q.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    const raw = q.value.trim(), s = raw.toUpperCase(); if (!s) return;
+    close();
+    if (/^DEX:/i.test(raw)) return load(SERVER ? 'nec' : 'dx', raw, L.iv);
+    if (/^SIM:/.test(s)) return selectSymbol(SERVER ? 'nec' : 'sim', s);
+    if (SERVER) return load('nec', s, L.iv);
+    const crypto = /(USDT|USDC|BTC|ETH|EUR)$/.test(s) && s.length > 5;
+    load(crypto ? 'bn' : 'td', s, L.iv);
+  });
+  const csvFile = h('input', { 'aria-label': 'CSV file', type: 'file', accept: '.csv,.txt,text/csv', onchange: (e) => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => importCSV(f.name.replace(/\.(csv|txt)$/i, ''), r.result); r.readAsText(f); } });
+  const paste = h('textarea', { 'aria-label': 'Paste CSV data', placeholder: 'Date,Open,High,Low,Close,Volume\n2026-11-20,352.87,354.34,340.56,342.56,80464200' });
+  const nameIn = h('input', { 'aria-label': 'Imported symbol name', type: 'text', placeholder: 'Name' });
   const importCSV = async (name, text) => { try { const bars = await PROVIDERS.csv.add(name, text); close(); toast(bars.length + ' bars imported'); load('csv', name, '1d'); } catch (e) { toast(e.message, 5000); } };
   const csvBox = h('details', { class: 'csv' }, h('summary', {}, 'Import CSV (any broker/Yahoo/Stooq export)'),
     h('div', { class: 'form' }, csvFile, paste, h('div', { class: 'row' }, nameIn, h('button', { class: 'btn primary', onclick: () => importCSV(nameIn.value.trim() || 'CSV', paste.value) }, 'Chart it'))));
@@ -830,8 +874,11 @@ function openSymbolSearch() {
       h('label', {}, h('span', {}, 'Symbol'), sym), h('label', {}, h('span', {}, 'Bar interval'), iv), h('label', {}, h('span', {}, 'Bars per second'), sp),
       h('button', { class: 'btn primary', onclick: async () => { try { const r = await api('POST', '/api/replay', { symbol: sym.value, interval: iv.value, speed: +sp.value, bars: 3000 }); close(); toast('Replay running as ' + r.id); load('nec', r.id, iv.value); } catch (e) { toast(e.message, 5000); } } }, 'Start replay')));
   })() : null;
-  const close = modal('Symbol search', h('div', {}, q, results, h('div', { class: 'row', style: 'margin-top:10px' }, demoBtn), replayBox, csvBox), { wide: true });
-  go(); setTimeout(() => q.focus(), 30);
+  const close = modal('Symbol search', h('div', {}, q,
+    h('div', { class: 'muted small' }, 'Choose a symbol below or search online. SIM:FAST and the AAPL demo work offline.'),
+    results, h('div', { class: 'row', style: 'margin-top:10px' }, demoBtn), replayBox, csvBox),
+    { wide: true, onClose: () => { clearTimeout(t); seq++; } });
+  go();
 }
 
 function dataModeBox() {
@@ -898,27 +945,60 @@ function renderWatch() {
   const list = $('#watchList'); if (!list) return; list.innerHTML = '';
   L.watch.forEach((w, i) => {
     const active = w.src === L.src && w.sym === L.sym;
-    const row = h('div', { class: 'w-row' + (active ? ' on' : ''), onclick: (e) => { if (e.target.closest('.w-x')) return; load(w.src, w.sym, PROVIDERS[w.src].intervals.includes(L.iv) ? L.iv : '1d'); if (window.innerWidth < 900) toggleWatch(false); } },
-      h('div', {}, h('b', {}, w.name || w.sym.replace(/^(BINANCE|STOOQ|TD|FH):/, '')), h('div', { class: 'muted small' }, srcTag(w.src, w.sym))),
-      h('div', { class: 'w-px', 'data-w': i }), h('button', { class: 'w-x icon-btn', title: 'Remove', onclick: () => { L.watch.splice(i, 1); saveLayout(); renderWatch(); }, html: icon.x }));
-    list.append(row);
+    const name = w.name || w.sym.replace(/^(BINANCE|STOOQ|TD|FH):/, ''), source = srcTag(w.src, w.sym);
+    const select = h('button', { class: 'w-select', 'aria-current': String(active), onclick: () => {
+      selectSymbol(w.src, w.sym);
+      if (window.innerWidth < 900) { toggleWatch(false); $('#watchBtn').focus(); }
+      else list.querySelectorAll('.w-select')[i]?.focus();
+    } },
+      h('span', { class: 'ell' }, h('b', {}, name), h('span', { class: 'muted small' }, source)),
+      h('span', { class: 'w-px', 'data-w': i }));
+    const remove = h('button', { class: 'w-x icon-btn', title: 'Remove', 'aria-label': 'Remove ' + name + ' · ' + source, html: icon.x, onclick: () => {
+      L.watch.splice(i, 1); saveLayout(); renderWatch();
+      (list.querySelectorAll('.w-select')[Math.min(i, L.watch.length - 1)] || $('#addWatch')).focus();
+    } });
+    list.append(h('div', { class: 'w-row' + (active ? ' on' : '') }, select, remove));
   });
   refreshWatchPrices();
 }
 async function refreshWatchPrices() {
-  const bn = L.watch.filter((w) => w.src === 'bn').map((w) => w.sym);
+  const token = S.loadToken, local = localChart();
+  const bn = local ? [] : L.watch.filter((w) => w.src === 'bn').map((w) => w.sym);
   let tk = {}; if (bn.length && !S.blocked) try { tk = await PROVIDERS.bn.tickers(bn); } catch (e) {}
   let nq = {};
-  if (SERVER) { const syms = L.watch.filter((w) => w.src === 'nec').map((w) => w.sym); if (syms.length) try { const j = await api('GET', '/api/quote?symbols=' + encodeURIComponent(syms.join(','))); for (const x of j.quotes || [j]) if (!x.error) nq[x.symbol] = x; } catch (e) {} }
+  if (SERVER && L.src === 'nec') {
+    const syms = L.watch.filter((w) => w.src === 'nec' && (!local || localSymbol(w.sym))).map((w) => w.sym);
+    if (syms.length) try {
+      const j = await api('GET', '/api/quote?symbols=' + encodeURIComponent(syms.join(',')));
+      for (const x of j.quotes || [j]) if (!x.error) nq[x.symbol] = x;
+    } catch (e) {}
+  }
+  if (token !== S.loadToken) return;
   L.watch.forEach(async (w, i) => {
     const el = document.querySelector(`[data-w="${i}"]`); if (!el) return;
     let q = w.src === 'bn' ? tk[w.sym] : null;
     if (w.src === 'nec' && nq[w.sym]) { const x = nq[w.sym], b = w.sym === L.sym && S.bars.length > 1 ? S.bars[S.bars.length - 2].close : null; q = { last: x.last, chg: b ? (x.last / b - 1) * 100 : 0 }; }
-    if (w.src === 'sim') { const m = PROVIDERS.sim.market(w.sym), b = m.bars(86400, 2); q = { last: m.quote.last, chg: b.length > 1 ? (m.quote.last / b[0].close - 1) * 100 : 0 }; } if (!q) q = await lastFromCache(w.src, w.sym, '1d');
-    if (q) el.innerHTML = `<div>${fmt(q.last, precisionFor(q.last))}</div><div class="${q.chg >= 0 ? 'up' : 'down'} small">${q.chg >= 0 ? '+' : ''}${q.chg.toFixed(2)}%</div>`;
+    if (w.src === 'demo') {
+      const { bars } = await PROVIDERS.demo.load(w.sym, '1d'), n = bars.length;
+      q = { last: bars[n - 1].close, chg: (bars[n - 1].close / bars[n - 2].close - 1) * 100 };
+    }
+    // Don't start background simulations just to populate the offline watchlist.
+    if (w.src === 'sim' && L.src === 'sim') {
+      const m = PROVIDERS.sim.market(w.sym), b = m.bars(86400, 2);
+      q = { last: m.quote.last, chg: b.length > 1 ? (m.quote.last / b[0].close - 1) * 100 : 0 };
+    }
+    if (!q && !local) q = await lastFromCache(w.src, w.sym, '1d');
+    if (q) el.innerHTML = `<span>${fmt(q.last, precisionFor(q.last))}</span><span class="${q.chg >= 0 ? 'up' : 'down'} small">${q.chg >= 0 ? '+' : ''}${q.chg.toFixed(2)}%</span>`;
+    else el.textContent = local && w.src !== 'sim' && !localSymbol(w.sym) ? 'Needs network' : '—';
   });
 }
-function toggleWatch(force) { const on = force ?? !document.body.classList.contains('watch-open'); document.body.classList.toggle('watch-open', on); store.set('watchOpen', on); setTimeout(positionLegends, 50); if (on) refreshWatchPrices(); }
+function toggleWatch(force) {
+  const on = force ?? !document.body.classList.contains('watch-open');
+  document.body.classList.toggle('watch-open', on);
+  $('#watchBtn').setAttribute('aria-expanded', String(on));
+  store.set('watchOpen', on); setTimeout(positionLegends, 50);
+  if (on) refreshWatchPrices();
+}
 
 // ------------------------------------------------------------------ misc UI
 function toast(msg, ms = 2500) { const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), ms); }
@@ -937,7 +1017,6 @@ function buildUI() {
   $('#setBtn').onclick = openSettings;
   $('#snapBtn').onclick = snapshot;
   $('#watchBtn').onclick = () => toggleWatch();
-  usdToEur(); // warm the EUR rate for local paper fills
   trade = createTrade({ fx: (c, b) => c === b ? 1 : /^(USD|USDT|USDC|FDUSD)$/.test(c) && b === 'EUR' ? usdEurSync() : 1, h, icon, fmt: (x, d) => fmt(x, d), toast, modal, esc, store, server: SERVER, api, nec: PROVIDERS.nec, getL: () => L, getS: () => S, memes: async () => SERVER ? (await api('GET', '/api/memes')).coins : PROVIDERS.sim.memes().list(),
     realMemes: async (kind, network) => kind === 'pump' ? (await api('GET', `/api/pump/feed?sort=${network}&limit=40`)).coins : kind === 'binance' ? (SERVER ? (await api('GET', '/api/memes/binance')).coins : await binanceMemes())
       : SERVER ? (await api('GET', `/api/dex/${kind}?network=${network}`)).pools : await (async () => { const r = await usdToEur(); return (await (kind === 'new' ? dexClient.newPools(network) : dexClient.trending(network))).map((p) => ({ ...p, liquidityEUR: p.liquidityUsd == null ? null : Math.round(p.liquidityUsd * r), mcapEUR: p.mcap == null ? null : Math.round(p.mcap * r) })); })(), onLocalFill: (f) => { if (f.symbol.startsWith('MEME:')) try { PROVIDERS.sim.market(f.symbol).onTrade(f.side, f.qty * f.price); } catch (e) {} }, getMain: () => mainSeries, load: (src, sym, iv) => load(src, sym, iv || (PROVIDERS[src].intervals.includes(L.iv) ? L.iv : '1m')), lastQuote: () => S.lastQuote || (S.bars.length ? (() => { const b = S.bars[S.bars.length - 1]; return { symbol: L.sym, last: b.close, bid: b.close, ask: b.close, time: b.time, ccy: S.meta.currency || 'USD' }; })() : null) });
@@ -947,21 +1026,25 @@ function buildUI() {
   const typeSel = $('#typeSel'); for (const [v, l] of CHART_TYPES) typeSel.append(h('option', { value: v }, l));
   typeSel.onchange = () => { L.type = typeSel.value; saveLayout(); rebuildMainSeries(); };
   const tb = $('#tools');
-  for (const t of TOOLS) tb.append(h('button', { class: 'tool' + (t.id === 'cursor' ? ' on' : ''), 'data-tool': t.id, title: t.label, onclick: () => setTool(S.tool === t.id ? 'cursor' : t.id) }, t.icon));
+  for (const t of TOOLS) tb.append(h('button', { class: 'tool' + (t.id === 'cursor' ? ' on' : ''), 'data-tool': t.id, title: t.label, 'aria-label': t.label, 'aria-pressed': String(t.id === S.tool), onclick: () => setTool(S.tool === t.id ? 'cursor' : t.id) }, t.icon));
   tb.append(h('span', { class: 'tsep' }),
-    h('label', { class: 'tool', title: 'Keep drawing tool active' }, h('input', { type: 'checkbox', id: 'stickyTool', hidden: true, onchange: (e) => e.target.parentNode.classList.toggle('on', e.target.checked) }), '🔒'),
-    h('button', { class: 'tool', id: 'delDraw', title: 'Delete selected drawing', onclick: deleteSelected }, '🗑'),
-    h('button', { class: 'tool', title: 'Remove all drawings', onclick: () => { if (!drawings.items.length) return; drawings.set([]); saveDrawings(); toast('Drawings cleared'); } }, '⌫'));
+    h('button', { class: 'tool', id: 'stickyTool', title: 'Keep drawing tool active', 'aria-label': 'Keep drawing tool active', 'aria-pressed': 'false', onclick: (e) => {
+      const btn = e.currentTarget;
+      btn.setAttribute('aria-pressed', String(btn.classList.toggle('on')));
+    } }, '🔒'),
+    h('button', { class: 'tool', id: 'delDraw', title: 'Delete selected drawing', 'aria-label': 'Delete selected drawing', onclick: deleteSelected }, '🗑'),
+    h('button', { class: 'tool', title: 'Remove all drawings', 'aria-label': 'Remove all drawings', onclick: () => { if (!drawings.items.length) return; drawings.set([]); saveDrawings(); toast('Drawings cleared'); } }, '⌫'));
   document.addEventListener('keydown', (e) => {
-    if (e.target.closest('input,textarea,select')) return;
+    if (e.defaultPrevented || e.isComposing || e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.target.closest('input,textarea,select,dialog,[contenteditable]')) return;
     if (e.key === 'Escape') setTool('cursor');
     if ((e.key === 'Delete' || e.key === 'Backspace') && drawings.selected >= 0) deleteSelected();
-    if (e.key === '/' ) { e.preventDefault(); openSymbolSearch(); }
-    if (e.key === 'i' && !e.metaKey && !e.ctrlKey) openIndicators();
-    if (e.key === 'b' && !e.metaKey && !e.ctrlKey) book?.toggle();
+    if (e.key === '/') { e.preventDefault(); openSymbolSearch(); }
+    if (e.key === 'i') openIndicators();
+    if (e.key === 'b') book?.toggle();
   });
   new ResizeObserver(() => positionLegends()).observe($('#chartWrap'));
   if (store.get('watchOpen', window.innerWidth >= 1100)) document.body.classList.add('watch-open');
+  $('#watchBtn').setAttribute('aria-expanded', String(document.body.classList.contains('watch-open')));
   setInterval(() => { if (document.body.classList.contains('watch-open') && !document.hidden) refreshWatchPrices(); }, 30000);
 }
 
@@ -970,7 +1053,7 @@ function boot() {
   if (!LC) { status('The chart engine failed to load.'); return; }
   engine.init(); buildUI(); createChart(); bindDrawingPointer();
   for (const st of L.studies) createStudyView(st);
-  layoutPanes(); renderToolbar(); renderLegend();
+  layoutPanes(); renderLegend();
   trade.render(); trade.start();
   book = createBook({ h, fmt, getL: () => L, getS: () => S, lastQuote: () => S.lastQuote, api, server: !!SERVER, dexClient, toast,
     eurOf: (x, c) => (c === 'EUR' ? x : /^(USD|USDT|USDC|FDUSD)$/.test(c) ? x * usdEurSync() : null),
