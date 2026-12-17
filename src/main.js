@@ -838,16 +838,18 @@ function dataModeBox() {
   const box = h('div', { class: 'modebox' }, h('div', { class: 'muted small' }, 'Loading data mode…'));
   const draw = async () => {
     try {
-      const [m, ib] = await Promise.all([api('GET', '/api/mode'), api('GET', '/api/ibkr')]); box.innerHTML = '';
-      const btn = (mode, label) => h('button', { class: 'btn small' + (m.mode === mode ? ' primary' : ''), disabled: mode === 'live' && m.live.locked, title: mode === 'live' && m.live.locked ? m.live.reason : '', onclick: async () => { try { await api('POST', '/api/mode', { mode }); toast('Data mode: ' + mode); draw(); load(); } catch (e) { toast(e.message, 5000); } } }, label);
-      const who = await api('GET', '/api/whoami').catch(() => ({ owner: false }));
-      const keyIn = h('input', { type: 'password', placeholder: 'own_… (printed when the server starts)', value: ownerKey.get(), style: 'width:220px' });
+      const [m, who] = await Promise.all([api('GET', '/api/mode'), api('GET', '/api/whoami')]);
+      const ib = who.owner ? await api('GET', '/api/ibkr').catch(() => null) : null;
+      box.innerHTML = '';
+      const btn = (mode, label) => h('button', { class: 'btn small' + (m.mode === mode ? ' primary' : ''), disabled: !who.owner || (mode === 'live' && m.live.locked), title: !who.owner ? 'Owner key required' : mode === 'live' && m.live.locked ? m.live.reason : '', onclick: async () => { try { await api('POST', '/api/mode', { mode }); toast('Data mode: ' + mode); draw(); load(); } catch (e) { toast(e.message, 5000); } } }, label);
+      const keyIn = h('input', { type: 'password', autocomplete: 'off', 'aria-label': 'Owner key', placeholder: 'Server owner key', value: ownerKey.get(), style: 'width:220px' });
       box.append(h('label', {}, h('span', {}, 'Owner key'), h('span', { class: 'row' }, keyIn, h('button', { class: 'btn small', onclick: () => { ownerKey.set(keyIn.value.trim()); toast(keyIn.value.trim() ? 'Owner key saved in this browser' : 'Owner key removed'); draw(); } }, 'Save'))),
-        h('p', { class: 'muted small' }, who.owner ? '✓ Owner: coin names visible, you can unkill, change limits and reset accounts.' : 'Not set: you see what agents see (no coin names) and cannot release kill switches. The key is in the server log and in data/secrets.json — never give it to an agent.'),
+        h('p', { class: 'muted small' }, who.owner ? 'Owner access enabled. Clear the field and save to remove the key from this browser.' :
+          (ownerKey.get() ? 'Key not recognized. ' : '') + 'Owner controls require the key in data/secrets.json or the configured NEC_OWNER_KEY. Save it only in a trusted browser.'),
         ...(who.halted ? [h('p', {}, h('button', { class: 'btn small primary', disabled: !who.owner, onclick: async () => { try { await api('POST', '/api/resume', {}); toast('Global kill switch released'); draw(); } catch (e) { toast(e.message, 5000); } } }, 'Release global kill switch'), h('span', { class: 'muted small' }, ' ' + who.halted))] : []));
       box.append(h('label', {}, h('span', {}, 'Stock data mode'), h('span', { class: 'row' }, btn('delayed', 'Delayed (free)'), btn('live', m.live.locked ? '🔒 Live' : 'Live'))),
         h('p', { class: 'muted small' }, m.live.locked ? 'Live is locked: ' + m.live.reason : 'Live available through Interactive Brokers (real-time needs IBKR market data subscriptions; without them IBKR sends delayed prices).'),
-        h('p', { class: 'muted small' }, `IBKR gateway: ${ib.configured ? (ib.gateway.authenticated ? 'logged in' : ib.gateway.reachable ? 'reachable, not logged in' : 'not reachable') : 'not configured'} · Order routing: ${ib.trading.toUpperCase()}. ${ib.note}`));
+        ib ? h('p', { class: 'muted small' }, `IBKR gateway: ${ib.configured ? (ib.gateway.authenticated ? 'logged in' : ib.gateway.reachable ? 'reachable, not logged in' : 'not reachable') : 'not configured'} · Order routing: ${ib.trading.toUpperCase()}. ${ib.note}`) : h('p', { class: 'muted small' }, who.owner ? 'Gateway status unavailable.' : 'Only the owner can change data mode or view gateway details.'));
     } catch (e) { box.innerHTML = ''; box.append(h('div', { class: 'muted small' }, 'Could not read data mode: ' + e.message)); }
   };
   draw(); return box;

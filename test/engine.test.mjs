@@ -7,6 +7,18 @@ import { BarBuilder, resample, bucket } from '../src/bars.js';
 const q = (symbol, last, spread = 0, extra = {}) => ({ symbol, last, bid: last - spread / 2, ask: last + spread / 2, time: extra.time ?? 1_700_000_000, ccy: extra.ccy ?? 'EUR' });
 const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) < eps, `${a} != ${b}`);
 
+test('account credentials survive a save and stay scoped to one account', () => {
+  const broker = new PaperBroker();
+  const first = broker.createAccount({ name: 'first' });
+  const second = broker.createAccount({ name: 'second' });
+  const restored = new PaperBroker().load(JSON.parse(JSON.stringify(broker)));
+  assert.match(first.token, /^tok_[0-9a-f]{48}$/);
+  assert.equal(restored.auth(first.id, first.token).name, 'first');
+  assert.throws(() => restored.auth(first.id, second.token), { status: 401 });
+  assert.throws(() => restored.auth(first.id, ''), { status: 401 });
+  assert.equal('token' in restored.summary(first.id), false);
+});
+
 test('market buy and sell with fees and slippage', () => {
   const b = new PaperBroker({ now: () => 1_700_000_000 });
   const a = b.createAccount({ name: 'bot', cash: 10000, feeBps: 10, minFee: 1, slippageBps: 0 });

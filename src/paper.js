@@ -8,6 +8,8 @@ const r6 = (x) => Math.abs(x) >= 0.01 || x === 0 ? Math.round(x * 1e6) / 1e6 : +
 const r2 = (x) => Math.round(x * 100) / 100;
 const rid = (p) => p + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
 
+const newToken = () => 'tok_' + Array.from(crypto.getRandomValues(new Uint8Array(24)), (b) => b.toString(16).padStart(2, '0')).join('');
+
 export const ORDER_TYPES = ['market', 'limit', 'stop', 'stop_limit'];
 
 export class PaperBroker {
@@ -28,7 +30,7 @@ export class PaperBroker {
     if (Object.values(this.accounts).some((a) => a.name.toLowerCase() === name.toLowerCase())) throw err(`account "${name}" already exists`);
     cash = +cash; if (!(cash > 0)) throw err('cash must be > 0');
     const a = {
-      id: id || rid('acc_'), token: token || rid('tok_') + rid(''), name, base: String(base).toUpperCase(), created: this.now(),
+      id: id || rid('acc_'), token: token || newToken(), name, base: String(base).toUpperCase(), created: this.now(),
       initial: cash, cash, positions: {}, orders: [], fills: [], equity: [],
       settings: { feeBps: +feeBps, minFee: +minFee, slippageBps: +slippageBps, allowShort: !!allowShort, leverage: Math.max(1, +leverage || 1), venueFees: venueFees !== false },
       realized: 0, fees: 0, peak: cash, maxDD: 0, roundTrips: 0, wins: 0,
@@ -37,8 +39,8 @@ export class PaperBroker {
     this.onEvent({ type: 'account', account: a.id, action: 'created' });
     return a;
   }
-  get(id) { const a = this.accounts[id] || Object.values(this.accounts).find((x) => x.name.toLowerCase() === String(id).toLowerCase()); if (!a) throw err('unknown account ' + id, 404); return a; }
-  auth(id, token) { const a = this.get(id); if (a.token !== token) throw err('wrong or missing token for account ' + a.name, 401); return a; }
+  get(id) { const a = Object.hasOwn(this.accounts, id) ? this.accounts[id] : Object.values(this.accounts).find((x) => x.name.toLowerCase() === String(id).toLowerCase()); if (!a) throw err('unknown account ' + id, 404); return a; }
+  auth(id, token) { const a = this.get(id); if (!token || a.token !== token) throw err('wrong or missing account token', 401); return a; }
   deleteAccount(id) { const a = this.get(id); delete this.accounts[a.id]; this.dirty = true; }
   reset(id, cash) {
     const a = this.get(id); const c = cash != null ? +cash : a.initial;
