@@ -82,6 +82,22 @@ test('stop triggers on a regular print; bracket children are OCO', () => {
   assert.ok(events.some(([, s, r]) => s === 'canceled' && /OCO/.test(r))); assert.equal(m.orders.size, 0);
 });
 
+test('saved one-second bars keep their point-in-time values as the same candle develops', () => {
+  const { m } = mk(base({ trades: [[T0 + 100, 10, 2, 'Q', '@'], [T0 + 550, 11, 5, 'Q', '@']] }));
+  m.advanceTo(T0 + 200);
+  const earlier = m.bars(1, 1).at(-1);
+  assert.equal(earlier.close, 10);
+  assert.equal(earlier.volume, 2);
+  m.advanceTo(T0 + 600);
+  const latest = m.bars(1, 1).at(-1);
+  assert.equal(latest.time, earlier.time);
+  assert.equal(latest.close, 11);
+  assert.equal(latest.volume, 7);
+  assert.equal(earlier.close, 10);
+  assert.equal(earlier.high, 10);
+  assert.equal(earlier.volume, 2);
+});
+
 test('no lookahead: everything visible at time T equals the data truncated at T', () => {
   const d = session(7, 6), { m } = mk(d);
   for (const frac of [0.13, 0.41, 0.77, 0.99]) {
