@@ -26,9 +26,9 @@ export function createTrade(ctx) {
     if (!local.accounts[st.account]) st.account = Object.keys(local.accounts)[0];
   }
   const B = {
-    async summary(id) { return server ? api('GET', '/api/accounts/' + id) : local.summary(id); },
-    async board() { return server ? (await api('GET', '/api/leaderboard')).leaderboard : local.leaderboard(); },
-    async fills(id) { return server ? (await api('GET', `/api/accounts/${id}/fills?limit=1000`)).fills : local.fills(id, 1000); },
+    async summary(id) { return server ? api('GET', '/api/accounts/' + id, null, tokens()[id]?.token) : local.summary(id); },
+    async board() { return server ? (await api('GET', '/api/leaderboard', null, tokens()[st.account]?.token)).leaderboard : local.leaderboard(); },
+    async fills(id) { return server ? (await api('GET', `/api/accounts/${id}/fills?limit=1000`, null, tokens()[id]?.token)).fills : local.fills(id, 1000); },
     async place(id, o) { if (server) return api('POST', `/api/accounts/${id}/orders`, o, tokens()[id]?.token); const q = ctx.lastQuote(); if (q) local.onQuote({ ...q, symbol: o.symbol }); return local.place(id, o); },
     async cancel(id, oid) { return server ? api('DELETE', `/api/accounts/${id}/orders/${oid}`, null, tokens()[id]?.token) : local.cancel(id, oid); },
     async close(id, sym) { return server ? api('POST', `/api/accounts/${id}/close`, { symbol: sym }, tokens()[id]?.token) : local.closePosition(id, sym); },
@@ -60,7 +60,10 @@ export function createTrade(ctx) {
       st.board = await B.board();
       if (!st.account || !st.board.some((a) => a.id === st.account)) { st.account = st.board.find((a) => B.canTrade(a.id))?.id || null; store.set('tradeAccount', st.account); }
       const ids = new Set([st.account, ...st.watched].filter(Boolean));
-      for (const id of ids) { if (st.board.some((a) => a.id === id)) st.summaries[id] = await B.summary(id); }
+      for (const id of ids) {
+        if (st.board.some((a) => a.id === id)) st.summaries[id] = await B.summary(id);
+        else { delete st.summaries[id]; delete st.fills[id]; }
+      }
       const ae = document.activeElement; if (!(ae && box()?.contains(ae) && /INPUT|SELECT|TEXTAREA/.test(ae.tagName))) render();
       overlays();
     } catch (e) { if (st.tab !== 'watch') renderError(e.message); }
@@ -114,7 +117,7 @@ export function createTrade(ctx) {
     if (!s) { wrap.append(h('p', { class: 'muted small' }, server ? 'Create an account to trade by hand. Agent accounts are under “Agents”.' : '')); return wrap; }
     wrap.append(h('div', { class: 'tp-sum' },
       h('div', {}, h('div', { class: 'muted small' }, 'Equity'), h('b', {}, fmt(s.equity, 2) + ' ' + s.base)),
-      h('div', {}, h('div', { class: 'muted small' }, 'Return'), h('b', { class: s.returnPct >= 0 ? 'up' : 'down' }, (s.returnPct >= 0 ? '+' : '') + s.returnPct.toFixed(2) + '%')),
+      h('div', {}, h('div', { class: 'muted small' }, 'Return'), h('b', { class: s.returnPct >= 0 ? 'up' : 'down' }, s.returnPct == null ? '—' : (s.returnPct >= 0 ? '+' : '') + s.returnPct.toFixed(2) + '%')),
       h('div', {}, h('div', { class: 'muted small' }, 'Cash'), h('span', {}, fmt(s.cash, 2))),
       h('div', {}, h('div', { class: 'muted small' }, 'Unrealized'), h('span', { class: s.unrealized >= 0 ? 'up' : 'down' }, fmt(s.unrealized, 2)))));
     wrap.append(ticket(s));
@@ -165,7 +168,7 @@ export function createTrade(ctx) {
       return wrap;
     }
     wrap.append(h('div', { class: 'muted small' }, 'Tick an account to show its trades and positions on the chart.'));
-    wrap.append(h('button', { class: 'btn small danger', title: 'Cancel all open orders and block new positions for every account', onclick: () => confirmBox('Activate the kill switch for ALL accounts? Open orders are canceled and no new positions or accounts until the owner releases it (Settings → Owner key).', async () => { try { const r = await api('POST', '/api/kill', {}); toast(`Kill switch on for ${r.killed} accounts`); refresh(); } catch (e) { toast(e.message); } }, 'Kill all') }, '⛔ Kill switch (all agents)'));
+    wrap.append(h('button', { class: 'btn small danger', title: 'Owner key required in Settings. Stop all accounts.', onclick: () => confirmBox('Stop all accounts? This requests cancellation of open orders. Only the owner can resume accounts.', async () => { try { const r = await api('POST', '/api/kill', {}); toast(r.accounts.some((a) => a.cancelFailed) ? 'Kill switch on. Cancellation incomplete. Check open orders.' : `Kill switch on for ${r.killed} accounts`, 6000); refresh(); } catch (e) { toast(e.message); } }, 'Kill all') }, '⛔ Kill switch (owner only)'));
     st.board.forEach((a, i) => {
       const on = st.watched.has(a.id);
       wrap.append(h('label', { class: 'tp-row ag' },

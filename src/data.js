@@ -200,7 +200,7 @@ export const SERVER = typeof window !== 'undefined' && window.NEC_SERVER ? windo
 export const ownerKey = { get: () => { try { return localStorage.getItem('nec_owner') || ''; } catch (e) { return ''; } }, set: (k) => { try { k ? localStorage.setItem('nec_owner', k) : localStorage.removeItem('nec_owner'); } catch (e) {} } };
 export async function api(method, path, body, token) {
   let r; const own = ownerKey.get();
-  try { r = await fetch(SERVER + path, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}), ...(own ? { 'x-nec-owner': own } : {}) }, body: body ? JSON.stringify(body) : undefined }); }
+  try { r = await fetch(SERVER + path, { method, redirect: 'error', headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}), ...(own ? { 'x-nec-owner': own } : {}) }, body: body ? JSON.stringify(body) : undefined }); }
   catch (e) { throw new NetworkBlocked('Server not reachable.'); }
   const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status); return j;
 }
@@ -213,7 +213,7 @@ const nec = {
   },
   async search(q) { const j = await api('GET', '/api/search?q=' + encodeURIComponent(q)); return j.results.map((r) => ({ src: 'nec', sym: r.id, name: r.name, ex: r.id.split(':')[0], type: r.type })); },
   es: null, handlers: {},
-  /** One EventSource per page: ticks for the current symbol plus all account events. */
+  /** One EventSource per page: ticks for the current symbol plus simulated account events. */
   stream(sym, iv, onBar, onTick) {
     this.es?.close();
     const es = this.es = new EventSource(SERVER + '/api/stream?accounts=*&hz=30&symbols=' + encodeURIComponent(sym));

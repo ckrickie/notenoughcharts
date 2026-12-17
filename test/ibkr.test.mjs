@@ -20,11 +20,13 @@ const mock = http.createServer((req, res) => {
     if (p === '/iserver/marketdata/history') return send({ data: Array.from({ length: 50 }, (_, i) => ({ t: (1.79e9 + i * 86400) * 1000, o: 90 + i * 0.1, h: 91 + i * 0.1, l: 89 + i * 0.1, c: 90.5 + i * 0.1, v: 1000 })), volumeFactor: 1 });
     if (p === '/iserver/account/DU123/orders' && req.method === 'POST') { const b = JSON.parse(body); gw.pending = b; return send([{ id: 'reply-1', message: ['You are about to submit an order outside trading hours'] }]); }
     if (p === '/iserver/reply/reply-1') { gw.placed.push(gw.pending); gw.positions = [{ conid: 14121, contractDesc: 'VOW3', ticker: 'VOW3', position: gw.pending.orders[0].quantity, avgCost: 91.55, mktPrice: 91.5, mktValue: 91.5 * gw.pending.orders[0].quantity, unrealizedPnl: -0.25, realizedPnl: 0, currency: 'EUR' }]; return send([{ order_id: '777', order_status: 'Submitted' }]); }
-    if (p === '/iserver/account/orders') return send({ orders: [{ orderId: 888, acct: 'DU123', ticker: 'VOW3', side: 'BUY', remainingQuantity: 1, orderType: 'LMT', price: '80', status: 'Submitted' }] });
+    if (p === '/iserver/account/orders') return send({ orders: [{ orderId: 888, acct: 'DU123', ticker: 'VOW3', side: 'BUY', remainingQuantity: 1, orderType: 'LMT', price: '80', status: 'Submitted' },
+      { orderId: 889, acct: 'U999' }, { orderId: 890 }] });
     if (p.startsWith('/iserver/account/DU123/order/') && req.method === 'DELETE') { gw.canceled.push(p.split('/').pop()); return send({ msg: 'Request was submitted' }); }
     if (p === '/portfolio/DU123/positions/0') return send(gw.positions);
     if (p === '/portfolio/DU123/summary') return send({ netliquidation: { amount: 1000000, currency: 'EUR' }, totalcashvalue: { amount: 999500 } });
-    if (p === '/iserver/account/trades') return send([{ execution_id: 'e1', symbol: 'VOW3', side: 'B', size: '5', price: '91.55', commission: '1.25', trade_time_r: 1.79e12 }]);
+    if (p === '/iserver/account/trades') return send([{ execution_id: 'e1', account: 'DU123', symbol: 'VOW3', side: 'B', size: '5', price: '91.55', commission: '1.25', trade_time_r: 1.79e12 },
+      { execution_id: 'e2', account: 'U999' }, { execution_id: 'e3' }]);
     send({ error: 'mock: no route ' + p }, 404);
   });
 });
@@ -73,8 +75,12 @@ test('IBKR trading is locked by default, paper-only when unlocked for paper', as
   assert.equal(o.id, '777'); assert.equal(o.broker, 'ibkr');
   const sent = gw.placed[0].orders; assert.equal(sent.length, 3, 'bracket = parent + TP + SL'); assert.equal(sent[0].conid, 14121); assert.equal(sent[1].parentId, sent[0].cOID);
 
-  const s = (await call('GET', '/api/accounts/' + a.id)).body; assert.equal(s.equity, 1000000); assert.equal(s.positions[0].qty, 5); assert.equal(s.openOrders.length, 1);
-  assert.equal((await call('GET', `/api/accounts/${a.id}/fills`)).body.fills[0].price, 91.55);
+  const s = (await call('GET', '/api/accounts/' + a.id, null, a.token)).body; assert.equal(s.equity, 1000000); assert.equal(s.positions[0].qty, 5); assert.equal(s.openOrders.length, 1);
+  const fills = (await own('GET', '/api/accounts/' + a.id + '/fills')).body.fills;
+  assert.deepEqual(fills.map((f) => f.id), ['e1']);
+  assert.equal(fills[0].price, 91.55);
+  const orders = (await call('GET', '/api/accounts/' + a.id + '/orders', null, a.token)).body.orders;
+  assert.deepEqual(orders.map((o) => o.orderId), [888]);
 
   const k = (await call('POST', `/api/accounts/${a.id}/kill`, {}, a.token)).body; assert.equal(k.canceled, 1); assert.deepEqual(gw.canceled, ['888']);
   const blocked = (await call('POST', `/api/accounts/${a.id}/orders`, { symbol: 'VOW3.DE', side: 'buy', qty: 1 }, a.token)).body; assert.match(blocked.reason, /kill switch/);

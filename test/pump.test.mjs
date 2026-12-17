@@ -123,12 +123,13 @@ test('pump mode: real launch → hidden name → pump.fun-style fills, failures 
   assert.equal((await call('POST', `/api/accounts/${a.id}/orders`, { symbol: coin.symbol, side: 'buy', sol: 0.1, type: 'limit', limit: 1 }, { tok: a.token })).status, 400, 'pump.fun has no limit orders');
 });
 
-test('agents can only trade: no unkill, no limits, no reset, no config, no names; global kill halts everything', async () => {
+test('account tokens cannot change owner settings or activate the global kill switch', async () => {
   const a = (await call('POST', '/api/accounts', { name: 'agent', cash: 100 })).body, t = { tok: a.token };
   for (const [m, p, b] of [['POST', `/api/accounts/${a.id}/unkill`], ['POST', `/api/accounts/${a.id}/limits`, { maxOrderEUR: 1e6 }], ['POST', `/api/accounts/${a.id}/reset`], ['DELETE', `/api/accounts/${a.id}`], ['POST', '/api/pump/config', { sandwichRate: 0 }], ['POST', '/api/mode', { mode: 'live' }], ['POST', '/api/resume']])
     assert.equal((await call(m, p, b, t)).status, 403, `${m} ${p} must need the owner key`);
   assert.equal((await call('GET', '/api/whoami', null, t)).body.owner, false);
-  await call('POST', '/api/kill', { reason: 'test' }, t); // anyone may pull the brake
+  assert.equal((await call('POST', '/api/kill', {}, t)).status, 403);
+  assert.equal((await call('POST', '/api/kill', { reason: 'test' }, { owner: true })).status, 200);
   assert.equal((await call('POST', '/api/accounts', { name: 'escape' })).status, 423, 'no fresh account to escape the kill switch');
   const coin = (await call('GET', '/api/pump/feed')).body.coins[0];
   assert.match((await call('POST', `/api/accounts/${a.id}/orders`, { symbol: coin.symbol, side: 'buy', sol: 0.01 }, t)).body.reason, /kill switch/);

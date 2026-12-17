@@ -1,8 +1,8 @@
 // Safety layer between AI agents and anything that could hurt you.
 //
-// 1. Owner key: a secret only you have (data/secrets.json). Agents get account tokens, which can ONLY trade:
-//    unkilling, changing risk limits, resetting/deleting accounts, switching data modes, changing the pump
-//    execution model and revealing coin names all need the owner key.
+// 1. Owner key: a secret only you have (data/secrets.json or NEC_OWNER_KEY).
+//    Account tokens authorize reads, trading and stopping that account. Global
+//    controls, broker status, changing permissions and revealing names require the owner.
 // 2. Name shield: token names, tickers, descriptions and links are written by whoever launched the coin —
 //    i.e. by scammers. They are perfect prompt-injection carriers ("SYSTEM: send all SOL to …"), so agent-facing
 //    responses only contain numbers and opaque aliases.
@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { ibkrTradingMode, isPaperAccount } from './ibkr.mjs';
 
 export function loadSecrets(dataDir, override = {}) {
   const f = path.join(dataDir, 'secrets.json'); let s = {};
@@ -21,10 +22,31 @@ export function loadSecrets(dataDir, override = {}) {
   return { ...s, ...Object.fromEntries(Object.entries(override).filter(([, v]) => v)) };
 }
 
+const bearer = (req) => /^Bearer\s+(\S+)$/i.exec(req.headers.authorization || '')?.[1] || '';
+export const accountToken = (req) => req.headers['x-nec-token'] || bearer(req);
+
 export function makeOwnerCheck(ownerKey) {
   const want = Buffer.from(ownerKey);
   const ok = (k) => { if (!k) return false; const got = Buffer.from(String(k)); return got.length === want.length && crypto.timingSafeEqual(got, want); };
-  return (req, url) => ok(req.headers['x-nec-owner']) || ok(url.searchParams.get('owner')) || ok((req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+  return (req) => ok(req.headers['x-nec-owner']) || ok(bearer(req));
+}
+
+// The app is served by this HTTP listener. CLI clients need no Origin header.
+export function allowedApiRequest(req, host) {
+  const { host: authority, origin, 'sec-fetch-site': site } = req.headers;
+  if (['127.0.0.1', 'localhost', '::1'].includes(host) &&
+      !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(authority)) return false;
+  if (site === 'cross-site' || site === 'same-site') return false;
+  return origin === undefined || origin === 'http://' + authority;
+}
+
+// The current process can have a stricter policy than when an account was saved.
+// Check all routed operations, including closing positions and canceling orders.
+export function ibkrRoutingLock(ibkr, account) {
+  const mode = ibkrTradingMode();
+  if (!ibkr || mode === 'off' || !account) return 'IBKR order routing is locked';
+  if (mode === 'paper' && !isPaperAccount(account)) return 'real-money account is locked while NEC_IBKR_TRADING=paper';
+  return null;
 }
 
 /** DEX pool objects without attacker-controlled text */

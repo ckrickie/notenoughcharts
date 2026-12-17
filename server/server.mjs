@@ -14,7 +14,7 @@ import { INDICATORS, BY_ID, run, defaults } from '../src/indicators.js';
 import { SIM_PRESETS } from '../src/sim.js';
 import { IbkrClient, ibkrTradingMode, isPaperAccount } from './ibkr.mjs';
 import { checkOrder, sanitizeLimits, IBKR_DEFAULT_LIMITS } from './risk.mjs';
-import { loadSecrets, makeOwnerCheck, shieldPool, shieldDexInfo, shieldSearch } from './guard.mjs';
+import { loadSecrets, makeOwnerCheck, accountToken, allowedApiRequest, ibkrRoutingLock, shieldPool, shieldDexInfo, shieldSearch } from './guard.mjs';
 import { PumpVenue } from './pump.mjs';
 import { previousSession } from './ticks.mjs';
 
@@ -24,8 +24,10 @@ const arg = (name, d) => { const i = process.argv.indexOf('--' + name); return i
 
 export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = path.join(ROOT, 'data'), hub: hubOpt, ibkr: ibkrOpt, quiet = false, ownerKey, aliasSecret, pumpCfg = {}, pumpSeed } = {}) {
   const log = quiet ? () => {} : (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
-  const ibkr = ibkrOpt !== undefined ? ibkrOpt : process.env.IBKR_GATEWAY ? new IbkrClient({ log }) : null;
-  const hub = hubOpt || new FeedHub({ tdKey: process.env.TWELVEDATA_KEY || '', finnhubKey: process.env.FINNHUB_KEY || '', alpacaKey: process.env.ALPACA_KEY_ID || '', alpacaSecret: process.env.ALPACA_SECRET_KEY || '', cgKey: process.env.COINGECKO_KEY || '', pumpKey: process.env.PUMPPORTAL_KEY || '', ibkr, mode: process.env.NEC_DATA_MODE || 'delayed', log });
+  // Keep gateway messages, order details and provider errors out of server logs.
+  // With an injected hub, routing requires an explicitly supplied client.
+  const ibkr = ibkrOpt !== undefined ? ibkrOpt : !hubOpt && process.env.IBKR_GATEWAY ? new IbkrClient() : null;
+  const hub = hubOpt || new FeedHub({ tdKey: process.env.TWELVEDATA_KEY || '', finnhubKey: process.env.FINNHUB_KEY || '', alpacaKey: process.env.ALPACA_KEY_ID || '', alpacaSecret: process.env.ALPACA_SECRET_KEY || '', cgKey: process.env.COINGECKO_KEY || '', pumpKey: process.env.PUMPPORTAL_KEY || '', ibkr, mode: process.env.NEC_DATA_MODE || 'delayed', log: (event) => log(event) });
   if (ibkr && !hub.ibkr) hub.ibkr = ibkr;
   const secrets = loadSecrets(dataDir, { ownerKey: ownerKey || process.env.NEC_OWNER_KEY, aliasSecret }); if (!hub.aliasSecret) hub.aliasSecret = secrets.aliasSecret;
   const isOwner = makeOwnerCheck(secrets.ownerKey);
@@ -36,43 +38,48 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   const tickAcct = (o) => tickOwner.get(o.id) || tickOwner.get(o.parentId);
   hub.onTickMarket = (mk) => {
     mk.onFill = (f) => { const acct = tickAcct(f.order); if (!acct) return; try { broker.externalPartial(acct, f.order.id, { qty: f.qty, price: f.price, ccy: 'USD', time: f.time / 1000, netFee: f.fee,
-      extra: { liquidity: f.liquidity, commission: +f.commission.toFixed(4), secFee: +f.secFee.toFixed(4), taf: +f.taf.toFixed(4), slippageBps: f.slippageBps, latencyMs: f.latencyMs } }); } catch (e) { log('tick fill', e.message); } };
+      extra: { liquidity: f.liquidity, commission: +f.commission.toFixed(4), secFee: +f.secFee.toFixed(4), taf: +f.taf.toFixed(4), slippageBps: f.slippageBps, latencyMs: f.latencyMs } }); } catch { log('tick fill failed'); } };
     mk.onOrder = (o, st, why) => { const acct = tickAcct(o); if (!acct) return; try {
       if (st === 'accepted') { tickOwner.set(o.id, acct); const a = broker.get(acct), bo = a.orders.find((x) => x.id === o.id);
         if (!bo) broker.addPending(acct, { id: o.id, symbol: mk.symbol, side: o.side, qty: o.qty, type: o.type, venue: 'tick', note: o.tag, status: 'open', tif: 'day', fields: { limit: o.limit, stop: o.stop, oco: o.oco, parent: o.parentId } });
         else if (bo.status === 'submitted') { bo.status = o.type === 'stop' ? 'open' : bo.filled ? 'partial' : 'open'; broker.dirty = true; } }
       else if (st === 'canceled' || st === 'rejected') broker.externalFail(acct, o.id, 'canceled', why || st, 0);
-    } catch (e) { log('tick order', e.message); } };
+    } catch { log('tick order failed'); } };
   };
   const tickCancel = (a, id) => { let n = 0; for (const o of a.orders.filter((x) => x.venue === 'tick' && (id === 'all' || x.id === id))) { const mk = hub.markets.get(o.symbol); if (mk?.cancel(o.id)) n++; } return n; }; // global kill: no orders, no new accounts until the owner resumes
   const ibCheck = setInterval(() => hub.checkIbkr(), 30000); ibCheck.unref?.(); await hub.checkIbkr();
-  if (ibkr) log(`IBKR gateway ${hub.ib.authenticated ? 'connected' : hub.ib.reachable ? 'reachable, NOT logged in' : 'not reachable'} · trading: ${ibkrTradingMode().toUpperCase()}`);
+  if (ibkr) log('IBKR configured · trading: ' + ibkrTradingMode().toUpperCase());
   const clients = new Set();
   const broker = new PaperBroker({ fx: (c, b) => hub.fx(c, b), onEvent: (e) => {
     // fills on simulated AMM tokens move the pool, like a real swap would
     if (e.type === 'fill' && e.fill.symbol.startsWith('MEME:')) { try { hub.market(e.fill.symbol).onTrade(e.fill.side, e.fill.qty * e.fill.price); } catch (err) {} }
-    broadcast(e);
+    // createAccount emits synchronously, before the server assigns the route.
+    if (e.action === 'created') queueMicrotask(() => broadcast(e));
+    else broadcast(e);
   } });
 
   // ---------------------------------------------------------------- persistence
   fs.mkdirSync(dataDir, { recursive: true });
   const stateFile = path.join(dataDir, 'paper-state.json');
-  try { broker.load(JSON.parse(fs.readFileSync(stateFile, 'utf8'))); log(`loaded ${Object.keys(broker.accounts).length} account(s) from ${stateFile}`); } catch (e) { if (e.code !== 'ENOENT') log('could not read state:', e.message); }
+  try { broker.load(JSON.parse(fs.readFileSync(stateFile, 'utf8'))); log('loaded paper state'); } catch (e) { if (e.code !== 'ENOENT') log('could not read paper state'); }
   const pumpFile = path.join(dataDir, 'pump-coins.json');
   const heldPump = () => { const s = new Set(); for (const a of Object.values(broker.accounts)) for (const k of Object.keys(a.positions)) if (k.startsWith('PUMP:')) s.add(k); return s; };
   const save = () => {
-    if (!broker.dirty) return; broker.dirty = false; const tmp = stateFile + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(broker)); fs.renameSync(tmp, stateFile);
+    if (!broker.dirty) return;
+    const tmp = stateFile + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(broker), { mode: 0o600 });
+    fs.renameSync(tmp, stateFile); broker.dirty = false;
     if (hub._pump) { const held = heldPump(); if (held.size || fs.existsSync(pumpFile)) fs.writeFileSync(pumpFile, JSON.stringify(hub._pump.snapshot(held))); }
   };
   let venue = null;
   const pumpVenue = () => {
     if (venue) return venue;
     const feed = hub.pumpFeed();
-    venue = new PumpVenue({ feed, broker, log, cfg: pumpCfg, ...(pumpSeed != null ? { seed: pumpSeed } : {}), solEur: () => { const r = hub.fx('SOL', 'EUR'); if (!(r > 0) || r === 1) throw new FeedError('SOL/EUR rate not loaded yet, try again in a few seconds', 503); return r; } });
+    venue = new PumpVenue({ feed, broker, cfg: pumpCfg, ...(pumpSeed != null ? { seed: pumpSeed } : {}), solEur: () => { const r = hub.fx('SOL', 'EUR'); if (!(r > 0) || r === 1) throw new FeedError('SOL/EUR rate not loaded yet, try again in a few seconds', 503); return r; } });
     hub.pumpView = { get delayMs() { return venue.cfg.viewDelayMs; }, netOf: (a) => venue.net(a) };
     return venue;
   };
-  if (heldPump().size) try { hub.pumpFeed().restore(JSON.parse(fs.readFileSync(pumpFile, 'utf8'))); pumpVenue(); } catch (e) { log('pump coins not restored:', e.message); }
+  if (heldPump().size) try { hub.pumpFeed().restore(JSON.parse(fs.readFileSync(pumpFile, 'utf8'))); pumpVenue(); } catch { log('pump coins not restored'); }
   const saver = setInterval(save, 2000); saver.unref?.();
 
   // keep quotes flowing for every symbol with a position or open order
@@ -82,7 +89,10 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   hub.refreshFx(); const fxTimer = setInterval(() => hub.refreshFx(), 6 * 3600e3); fxTimer.unref?.();
 
   // ---------------------------------------------------------------- SSE
+  // The paper engine's snapshots are meaningful only for simulated accounts.
+  const publicAccount = (id) => Object.hasOwn(broker.accounts, id) && broker.accounts[id].route !== 'ibkr';
   function broadcast(e) {
+    if (e.account && !publicAccount(e.account)) return;
     for (const c of clients) {
       if (c.accounts && e.account && !c.accounts.has(e.account) && !c.accounts.has('*')) continue;
       send(c, e.type, e.type === 'fill' ? { account: e.account, ...e.fill } : e.type === 'order' ? { account: e.account, ...e.order } : e);
@@ -107,7 +117,7 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     const now = Date.now();
     for (const c of clients) {
       for (const [s, t] of c.pending) if (now - (c.sent.get(s) || 0) >= c.minGap) { c.sent.set(s, now); c.pending.delete(s); send(c, 'tick', packTick(t)); }
-      if (c.accounts && now - c.lastAcct > 1000) { c.lastAcct = now; for (const id of c.accounts) if (id !== '*' && broker.accounts[id]) send(c, 'account', broker.summary(id)); }
+      if (c.accounts && now - c.lastAcct > 1000) { c.lastAcct = now; for (const id of c.accounts) if (id !== '*' && publicAccount(id)) send(c, 'account', broker.summary(id)); }
     }
   }, 25); flush.unref?.();
   const hb = setInterval(() => { for (const c of clients) try { c.res.write(': ping\n\n'); } catch (e) {} }, 15000); hb.unref?.();
@@ -118,7 +128,6 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     let d = ''; req.on('data', (c) => { d += c; if (d.length > 1e5) { reject(new FeedError('body too large', 413)); req.destroy(); } });
     req.on('end', () => { if (!d) return resolve({}); try { resolve(JSON.parse(d)); } catch (e) { reject(new FeedError('body must be JSON')); } });
   });
-  const token = (req, url) => (req.headers.authorization || '').replace(/^Bearer\s+/i, '') || req.headers['x-nec-token'] || url.searchParams.get('token') || '';
   let indexHtml = null;
   const appHtml = () => {
     if (!indexHtml || process.env.NEC_DEV) {
@@ -129,14 +138,31 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   };
 
   const owner = (fn) => (q, b, m, tok, ctx) => { if (!ctx.owner) throw new FeedError('owner key required — agents cannot do this', 403); return fn(q, b, m, tok, ctx); };
+  const canRead = (a, tok, ctx) => a.route !== 'ibkr' || ctx.owner || (tok && tok === a.token);
+  const accountRead = (fn) => (q, b, m, tok, ctx) => {
+    const a = broker.get(m[1]);
+    if (!canRead(a, tok, ctx)) throw new FeedError('owner key or matching account token required', 401);
+    if (a.route === 'ibkr' && !ibkr) throw new FeedError('IBKR is not configured', 423);
+    return fn(a, q, m);
+  };
+  const publicMode = () => {
+    const { mode, live, crypto } = hub.modeInfo();
+    return { mode, crypto, live: { locked: live.locked, reason: live.locked ? 'Live stock data requires a connected gateway.' : null } };
+  };
   const routes = [
-    ['GET', /^\/api\/health$/, () => ({ ok: true, name: 'NotEnoughCharts', version: VERSION, time: Date.now() / 1000, data: hub.modeInfo(), feeds: { binance: true, dex: 'GeckoTerminal (history) + DexScreener (quotes) + GoPlus (security)', stooq: true, alpaca: !!hub.alpacaKey, twelvedata: !!hub.tdKey, finnhub: !!hub.finnhubKey, ibkr: hub.ib, fx: hub.fxSource }, ibkrTrading: ibkrTradingMode(), halted, pump: hub._pump ? hub._pump.status() : 'idle (starts on first use)', accounts: Object.keys(broker.accounts).length, markets: hub.listMarkets().length })],
-    ['GET', /^\/api\/mode$/, () => hub.modeInfo()],
+    ['GET', /^\/api\/health$/, () => ({ ok: true, name: 'NotEnoughCharts', version: VERSION, time: Date.now() / 1000, data: publicMode(), feeds: { binance: true, dex: 'GeckoTerminal (history) + DexScreener (quotes) + GoPlus (security)', stooq: true, alpaca: !!hub.alpacaKey, twelvedata: !!hub.tdKey, finnhub: !!hub.finnhubKey, fx: hub.fxSource }, halted: !!halted, pump: hub._pump ? hub._pump.status() : 'idle (starts on first use)', accounts: Object.keys(broker.accounts).filter(publicAccount).length, markets: hub.listMarkets().length })],
+    ['GET', /^\/api\/mode$/, publicMode],
     ['POST', /^\/api\/mode$/, owner((q, b) => hub.setMode(b.mode))],
-    ['GET', /^\/api\/ibkr$/, async () => { await hub.checkIbkr(); const out = { configured: !!ibkr, gateway: hub.ib, trading: ibkrTradingMode(), note: tradingNote() }; if (hub.ib.authenticated) try { out.accounts = (await ibkr.accounts()).accounts.map((a) => ({ id: a, paper: isPaperAccount(a) })); } catch (e) { out.error = e.message; } return out; }],
-    ['POST', /^\/api\/kill$/, async (q, b) => { halted = b.reason || 'global kill switch'; const r = []; for (const a of Object.values(broker.accounts)) r.push(await kill(a, 'global kill switch')); log('GLOBAL KILL SWITCH'); return { killed: r.length, accounts: r, halted: true }; }],
+    ['GET', /^\/api\/ibkr$/, owner(async () => {
+      await hub.checkIbkr();
+      const { reachable, authenticated, connected, competing } = hub.ib;
+      const out = { configured: !!ibkr, gateway: { reachable, authenticated, connected, competing }, trading: ibkrTradingMode(), note: tradingNote() };
+      if (authenticated) try { out.accounts = (await ibkr.accounts()).accounts.map((a) => ({ id: a, paper: isPaperAccount(a) })); } catch { out.error = 'Could not load gateway accounts'; }
+      return out;
+    })],
+    ['POST', /^\/api\/kill$/, owner(async (q, b) => { halted = b.reason || 'global kill switch'; const r = []; for (const a of Object.values(broker.accounts)) r.push(await kill(a, 'global kill switch')); log('GLOBAL KILL SWITCH'); return { killed: r.length, accounts: r, halted: true }; })],
     ['POST', /^\/api\/resume$/, owner(() => { halted = null; for (const a of Object.values(broker.accounts)) { delete a.killed; a.dayStart = null; } broker.dirty = true; log('global kill switch released by owner'); return { ok: true }; })],
-    ['GET', /^\/api\/whoami$/, (q, b, m, tok, ctx) => ({ owner: ctx.owner, halted, note: ctx.owner ? 'owner: full access, names visible' : 'agent: can trade its own account only; coin names hidden' })],
+    ['GET', /^\/api\/whoami$/, (q, b, m, tok, ctx) => ({ owner: ctx.owner, halted: ctx.owner ? halted : !!halted, note: ctx.owner ? 'owner: full access, names visible' : 'agent: can trade its own account only; coin names hidden' })],
     ['GET', /^\/api\/symbols$/, () => ({ sims: Object.entries(SIM_PRESETS).map(([id, p]) => ({ id, name: p.name, ticksPerSec: p.tps, vol: p.vol })), examples: ['BTCUSDT', 'ETHUSDT', 'SIM:FAST', 'AAPL', 'VOW3.DE', 'BABA', '4751.JP'], intervals: Object.keys(IV_SEC), markets: hub.listMarkets() })],
     ['GET', /^\/api\/search$/, async (q, b, m, tok, ctx) => { const r = await hub.search(q.get('q')); return { results: ctx.owner ? r : shieldSearch(r) }; }],
     ['GET', /^\/api\/resolve$/, (q) => { const r = hub.resolve(q.get('symbol')); return { ...r, ccy: hub.ccyOf(r) }; }],
@@ -148,28 +174,40 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
       if (halted) throw new FeedError('global kill switch is on — no new accounts until the owner resumes', 423);
       if (b.route === 'ibkr') { if (!ctx.owner) throw new FeedError('owner key required to create an IBKR-routed account', 403); return createIbkrAccount(b); }
       if (b.limits && !ctx.owner) throw new FeedError('owner key required to set risk limits', 403);
-      const a = broker.createAccount(b); a.route = 'sim'; a.limits = sanitizeLimits(b.limits || {}); log(`account created: ${a.name}`);
+      const { name, cash, base, feeBps, minFee, slippageBps, allowShort, leverage, venueFees } = b;
+      const limits = sanitizeLimits(b.limits || {});
+      const a = broker.createAccount({ name, cash, base, feeBps, minFee, slippageBps, allowShort, leverage, venueFees });
+      a.route = 'sim'; a.limits = limits;
       return { ...broker.summary(a.id), limits: a.limits, token: a.token, note: 'Keep the token: it is required to trade this account.' };
     }],
     ['POST', /^\/api\/accounts\/([^/]+)\/limits$/, owner((q, b, m) => { const a = broker.get(m[1]); a.limits = sanitizeLimits(b, a.limits || {}); broker.dirty = true; return { limits: a.limits }; })],
     ['POST', /^\/api\/accounts\/([^/]+)\/kill$/, async (q, b, m, tok) => kill(broker.auth(m[1], tok), b.reason || 'manual')],
     ['POST', /^\/api\/accounts\/([^/]+)\/unkill$/, owner((q, b, m) => { const a = broker.get(m[1]); delete a.killed; a.dayStart = null; broker.dirty = true; return { ok: true }; })],
-    ['GET', /^\/api\/accounts$/, () => ({ accounts: board() })],
-    ['GET', /^\/api\/leaderboard$/, () => ({ leaderboard: board() })],
-    ['GET', /^\/api\/accounts\/([^/]+)$/, (q, b, m) => summaryOf(broker.get(m[1]))],
+    ['GET', /^\/api\/accounts$/, (q, b, m, tok, ctx) => ({ accounts: board(tok, ctx) })],
+    ['GET', /^\/api\/leaderboard$/, (q, b, m, tok, ctx) => ({ leaderboard: board(tok, ctx) })],
+    ['GET', /^\/api\/accounts\/([^/]+)$/, accountRead(summaryOf)],
     ['DELETE', /^\/api\/accounts\/([^/]+)$/, owner((q, b, m) => { broker.get(m[1]); broker.deleteAccount(m[1]); return { ok: true }; })],
     ['POST', /^\/api\/accounts\/([^/]+)\/reset$/, owner((q, b, m) => { broker.get(m[1]); return broker.reset(m[1], b.cash); })],
-    ['GET', /^\/api\/accounts\/([^/]+)\/orders\/([^/]+)$/, (q, b, m) => { const o = broker.order(m[1], m[2]); if (!o) throw new FeedError('no order ' + m[2], 404); return o; }],
-    ['GET', /^\/api\/accounts\/([^/]+)\/orders$/, async (q, b, m) => { const a = broker.get(m[1]); return { orders: a.route === 'ibkr' ? await ibkr.openOrders() : broker.orders(m[1], q.get('status') || 'open') }; }],
-    ['GET', /^\/api\/accounts\/([^/]+)\/fills$/, async (q, b, m) => { const a = broker.get(m[1]); return { fills: a.route === 'ibkr' ? (await ibkr.trades()).map(ibFill) : broker.fills(m[1], Math.min(5000, +q.get('limit') || 50)) }; }],
-    ['GET', /^\/api\/accounts\/([^/]+)\/equity$/, (q, b, m) => ({ equity: broker.equityCurve(m[1]) })],
+    ['GET', /^\/api\/accounts\/([^/]+)\/orders\/([^/]+)$/, accountRead(async (a, q, m) => {
+      const o = a.route === 'ibkr' ? (await ibOrders(a)).find((x) => String(x.orderId) === m[2]) : broker.order(a.id, m[2]);
+      if (!o) throw new FeedError('no order ' + m[2], 404);
+      return o;
+    })],
+    ['GET', /^\/api\/accounts\/([^/]+)\/orders$/, accountRead(async (a, q) => ({
+      orders: a.route === 'ibkr' ? await ibOrders(a) : broker.orders(a.id, q.get('status') || 'open'),
+    }))],
+    ['GET', /^\/api\/accounts\/([^/]+)\/fills$/, accountRead(async (a, q) => ({
+      fills: a.route === 'ibkr' ? ibRows(a, await ibkr.trades()).map(ibFill) : broker.fills(a.id, Math.min(5000, +q.get('limit') || 50)),
+    }))],
+    ['GET', /^\/api\/accounts\/([^/]+)\/equity$/, accountRead((a) => ({ equity: broker.equityCurve(a.id) }))],
     ['POST', /^\/api\/accounts\/([^/]+)\/orders$/, async (q, b, m, tok) => {
       const a = broker.auth(m[1], tok); const orders = Array.isArray(b.orders) ? b.orders : [b];
       const out = [];
       for (const o of orders) {
+        const lock = a.route === 'ibkr' && ibkrRoutingLock(ibkr, a.ibAccount);
+        if (lock) { out.push({ status: 'rejected', reason: lock, symbol: o.symbol }); continue; }
         const r = hub.resolve(o.symbol); hub.keep(r.id); const lq = await hub.waitQuote(r.id, 6000); if (lq && !broker.quote(r.id)) broker.onQuote({ ...lq, symbol: r.id });
-        const placed = await routeOrder(a, { ...o, symbol: r.id }, lq); out.push(placed);
-        log(`${a.name}: ${placed.side} ${placed.qty} ${placed.symbol} ${placed.type} → ${placed.status}${placed.avgFill ? ' @ ' + placed.avgFill : ''}${placed.reason ? ' (' + placed.reason + ')' : ''}`);
+        out.push(await routeOrder(a, { ...o, symbol: r.id }, lq));
       }
       return Array.isArray(b.orders) ? { orders: out } : out[0];
     }],
@@ -218,13 +256,13 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     const { accounts } = await ibkr.accounts(), ibAccount = b.ibAccount || accounts[0];
     if (!accounts.includes(ibAccount)) throw new FeedError(`IBKR account ${ibAccount} not found (have: ${accounts.join(', ')})`, 404);
     if (mode === 'paper' && !isPaperAccount(ibAccount)) throw new FeedError(`${ibAccount} is a real-money account. Only paper accounts (DU…) are allowed while NEC_IBKR_TRADING=paper.`, 423);
+    const limits = sanitizeLimits(b.limits || {}, IBKR_DEFAULT_LIMITS);
     const a = broker.createAccount({ name: b.name, cash: 1, base: b.base || 'EUR' });
-    Object.assign(a, { route: 'ibkr', ibAccount, limits: sanitizeLimits(b.limits || {}, IBKR_DEFAULT_LIMITS) });
-    log(`IBKR-routed account ${a.name} → ${ibAccount} (${isPaperAccount(ibAccount) ? 'paper' : 'REAL MONEY'})`);
+    Object.assign(a, { route: 'ibkr', ibAccount, limits });
     return { id: a.id, name: a.name, route: 'ibkr', ibAccount, paper: isPaperAccount(ibAccount), limits: a.limits, token: a.token };
   }
   async function routeOrder(a, o, quote) {
-    if (halted) return { status: 'rejected', reason: 'global kill switch is on: ' + halted, symbol: o.symbol };
+    if (halted) return { status: 'rejected', reason: 'global kill switch is on', symbol: o.symbol };
     const tmk = hub.markets.get(o.symbol);
     if (tmk?.kind === 'tick') {
       if (a.route === 'ibkr') return { status: 'rejected', reason: 'replays are paper-only', symbol: o.symbol };
@@ -251,36 +289,59 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     let qty = o.qty != null ? +o.qty : (o.notional != null && px ? +o.notional / (px * fx) : null);
     const equity = a.route === 'ibkr' ? (await ibSummary(a)).equity : sumLight.equity;
     const why = qty ? checkOrder(a, { symbol: o.symbol, side: String(o.side).toLowerCase(), qty }, { position: pos, price: px, fx, equity }) : null;
-    if (why) { log(`${a.name}: BLOCKED ${o.side} ${o.symbol} — ${why}`); broker.dirty = true; return { status: 'rejected', reason: 'risk: ' + why, symbol: o.symbol, side: o.side, qty }; }
+    if (why) { broker.dirty = true; return { status: 'rejected', reason: 'risk: ' + why, symbol: o.symbol, side: o.side, qty }; }
     if (a.route !== 'ibkr') return broker.place(a.id, o);
-    if (ibkrTradingMode() === 'off') return { status: 'rejected', reason: 'IBKR order routing is locked', symbol: o.symbol };
-    if (ibkrTradingMode() === 'paper' && !isPaperAccount(a.ibAccount)) return { status: 'rejected', reason: 'real-money account is locked while NEC_IBKR_TRADING=paper', symbol: o.symbol };
+    const lock = ibkrRoutingLock(ibkr, a.ibAccount);
+    if (lock) return { status: 'rejected', reason: lock, symbol: o.symbol };
     if (!qty) throw new FeedError('qty required for IBKR orders (or a quote to size notional)');
     const sym = o.symbol.replace(/^IB:/, '');
     return ibkr.placeOrder(a.ibAccount, { ...o, symbol: sym, side: String(o.side).toLowerCase(), qty: Math.floor(qty) || qty });
   }
+  // Gateway order and trade lists are shared across accounts. Ignore untagged rows.
+  function ibRows(a, rows) {
+    return rows.filter((row) => {
+      const ids = [row.acct, row.account, row.accountId, row.account_id, row.acctId, row.accountCode].filter((id) => id != null);
+      return ids.length > 0 && ids.every((id) => id === a.ibAccount);
+    });
+  }
+  const ibOrders = async (a) => ibRows(a, await ibkr.openOrders());
   async function ibSummary(a) {
-    const [sum, pos, orders] = await Promise.all([ibkr.summary(a.ibAccount), ibkr.positions(a.ibAccount), ibkr.openOrders().catch(() => [])]);
+    const [sum, pos, orders] = await Promise.all([ibkr.summary(a.ibAccount), ibkr.positions(a.ibAccount), ibOrders(a).catch(() => [])]);
     const amt = (k) => sum?.[k]?.amount ?? null;
     const positions = pos.map((p) => ({ symbol: 'IB:' + (p.ticker || p.contractDesc), conid: p.conid, qty: p.position, avg: p.avgCost, price: p.mktPrice, ccy: p.currency, value: p.mktValue, unrealized: p.unrealizedPnl, realized: p.realizedPnl, unrealizedPct: p.avgCost ? Math.round((p.mktPrice / p.avgCost - 1) * 10000) / 100 * Math.sign(p.position) : 0 }));
-    const s = { id: a.id, name: a.name, route: 'ibkr', ibAccount: a.ibAccount, paper: isPaperAccount(a.ibAccount), base: sum?.netliquidation?.currency || a.base, equity: amt('netliquidation'), cash: amt('totalcashvalue'), unrealized: positions.reduce((x, p) => x + (p.unrealized || 0), 0), realized: positions.reduce((x, p) => x + (p.realized || 0), 0), positions, openOrders: orders.filter((o) => !o.acct || o.acct === a.ibAccount).map((o) => ({ id: String(o.orderId), symbol: 'IB:' + o.ticker, side: String(o.side).toLowerCase(), qty: o.remainingQuantity ?? o.totalSize, type: String(o.orderType).toLowerCase(), limit: o.price ? +o.price : undefined, status: o.status })), limits: a.limits, killed: a.killed || null };
+    const s = { id: a.id, name: a.name, route: 'ibkr', ibAccount: a.ibAccount, paper: isPaperAccount(a.ibAccount), base: sum?.netliquidation?.currency || a.base, equity: amt('netliquidation'), cash: amt('totalcashvalue'), unrealized: positions.reduce((x, p) => x + (p.unrealized || 0), 0), realized: positions.reduce((x, p) => x + (p.realized || 0), 0), positions, openOrders: orders.map((o) => ({ id: String(o.orderId), symbol: 'IB:' + o.ticker, side: String(o.side).toLowerCase(), qty: o.remainingQuantity ?? o.totalSize, type: String(o.orderType).toLowerCase(), limit: o.price ? +o.price : undefined, status: o.status })), limits: a.limits, killed: a.killed || null };
     a._lastEquity = s.equity; return s;
   }
   const ibPosition = async (a, sym) => { try { const conid = await ibkr.conid(sym.replace(/^IB:/, '')); const p = (await ibkr.positions(a.ibAccount)).find((x) => x.conid === conid); return p?.position || 0; } catch (e) { return 0; } };
   const ibFill = (t) => ({ id: t.execution_id, symbol: 'IB:' + t.symbol, side: String(t.side).toLowerCase().startsWith('b') ? 'buy' : 'sell', qty: +t.size, price: +t.price, fee: +(t.commission || 0), time: (t.trade_time_r || Date.now()) / 1000, broker: 'ibkr' });
-  async function ibCancel(a, id) { const list = id === 'all' ? (await ibSummary(a)).openOrders.map((o) => o.id) : [id]; for (const x of list) await ibkr.cancel(a.ibAccount, x); return list.length; }
+  async function ibCancel(a, id) {
+    const lock = ibkrRoutingLock(ibkr, a.ibAccount);
+    if (lock) throw new FeedError(lock, 423);
+    const list = id === 'all' ? (await ibOrders(a)).map((o) => String(o.orderId)) : [id];
+    for (const x of list) await ibkr.cancel(a.ibAccount, x);
+    return list.length;
+  }
   async function ibClose(a, symbol) {
+    const lock = ibkrRoutingLock(ibkr, a.ibAccount);
+    if (lock) throw new FeedError(lock, 423);
     const s = await ibSummary(a), out = [];
     for (const p of s.positions) if (!symbol || p.symbol.endsWith(':' + String(symbol).replace(/^IB:/, '').toUpperCase())) out.push(await ibkr.placeOrder(a.ibAccount, { symbol: String(p.conid), side: p.qty > 0 ? 'sell' : 'buy', qty: Math.abs(p.qty), type: 'market' }));
     return out;
   }
   async function kill(a, reason) {
     a.killed = reason; broker.dirty = true;
-    let canceled = 0; try { canceled = a.route === 'ibkr' ? await ibCancel(a, 'all') : broker.cancel(a.id, 'all') + tickCancel(a, 'all'); } catch (e) { log('kill cancel failed', a.name, e.message); }
-    log(`KILL SWITCH ${a.name}: ${reason} (${canceled} orders canceled)`); return { account: a.name, killed: reason, canceled };
+    let canceled = 0, cancelFailed = false;
+    try { canceled = a.route === 'ibkr' ? await ibCancel(a, 'all') : broker.cancel(a.id, 'all') + tickCancel(a, 'all'); }
+    catch { cancelFailed = true; log('kill switch active, cancellation failed or locked'); }
+    return { account: a.name, killed: reason, canceled, cancelFailed };
   }
   async function summaryOf(a) { if (a.route === 'ibkr') return ibSummary(a); return { ...broker.summary(a.id), route: 'sim', limits: a.limits || {}, killed: a.killed || null }; }
-  const board = () => broker.leaderboard().map((x) => { const a = broker.accounts[x.id]; return a.route === 'ibkr' ? { ...x, route: 'ibkr', ibAccount: a.ibAccount, equity: a._lastEquity ?? null, returnPct: null } : { ...x, route: 'sim', killed: a.killed || null }; });
+  const board = (tok, ctx) => broker.leaderboard()
+    .filter((x) => canRead(broker.accounts[x.id], tok, ctx))
+    .map((x) => {
+      const a = broker.accounts[x.id];
+      return a.route === 'ibkr' ? { ...x, route: 'ibkr', ibAccount: a.ibAccount, equity: a._lastEquity ?? null, returnPct: null } : { ...x, route: 'sim', killed: a.killed || null };
+    });
 
   async function indicatorsFor(q) {
     const sym = q.get('symbol'), iv = q.get('interval') || '1h', last = Math.max(1, Math.min(500, +q.get('last') || 3));
@@ -301,19 +362,23 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   }
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://x');
     try {
+      const url = new URL(req.url, 'http://x');
+      if (url.pathname.startsWith('/api/') && !allowedApiRequest(req, host)) return json(res, 403, { error: 'same-origin requests only' });
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(appHtml()); }
       if (req.method === 'GET' && url.pathname === '/api/stream') return openStream(req, res, url);
-      const tok = token(req, url);
+      const tok = accountToken(req);
       for (const [m, re, fn] of routes) {
         if (req.method !== m) continue; const match = url.pathname.match(re); if (!match) continue;
         const body = m === 'POST' ? await readBody(req) : {};
-        const out = await fn(url.searchParams, body, match, tok, { owner: isOwner(req, url) });
+        const out = await fn(url.searchParams, body, match, tok, { owner: isOwner(req) });
         return json(res, 200, out);
       }
       json(res, 404, { error: 'not found', see: '/api/help' });
-    } catch (e) { json(res, e.status || 500, { error: e.message }); if (!e.status) log('error', req.method, url.pathname, e.stack); }
+    } catch (e) {
+      if (!e.status) log('request failed');
+      json(res, e.status || 500, { error: e.status ? e.message : 'Request failed' });
+    }
   });
   routes.push(['GET', /^\/api\/help$/, () => ({ docs: 'https://github.com/ckrickie/notenoughcharts#paper-trading-api', endpoints: routes.map(([m, re]) => m + ' ' + re.source.replace(/\\\//g, '/').replace(/^\^|\$$/g, '')) })]);
 
@@ -330,9 +395,9 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
 
   await new Promise((resolve) => server.listen(port, host, resolve));
   const addr = server.address();
-  log(`NotEnoughCharts ${VERSION} → http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}  (data: ${dataDir})`);
-  log(`owner key: ${secrets.ownerKey}  (paste into Settings → Owner key; never give it to an agent)`);
-  if (host !== '127.0.0.1' && host !== 'localhost') log('warning: listening beyond localhost. Anyone on your network can read accounts; trading still needs the account token.');
+  log(`NotEnoughCharts ${VERSION} → http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}`);
+  log('Owner key: use NEC_OWNER_KEY if configured, otherwise see secrets.json in the data directory.');
+  if (!['127.0.0.1', 'localhost', '::1'].includes(host)) log('warning: listening beyond localhost. Simulated accounts are public. Use only on a trusted network.');
   const close = async () => { save(); clearInterval(saver); clearInterval(ibCheck); clearInterval(flush); clearInterval(hb); clearInterval(fxTimer); hub.close(); for (const c of clients) c.res.end(); await new Promise((r) => server.close(r)); };
   return { server, hub, broker, port: addr.port, close, save, ownerKey: secrets.ownerKey, pumpVenue };
 }
