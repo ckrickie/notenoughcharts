@@ -1,6 +1,7 @@
 // Paper-trading broker: accounts, orders (market/limit/stop/stop-limit, brackets), fills against
 // live bid/ask with fees and slippage, multi-currency P&L, shorts, leverage limits, stats.
 // Pure JS with no I/O: the server and the browser persist it with toJSON()/fromJSON().
+import { buildReport, closedTrades } from './report.js';
 
 // DEX pool addresses are case-sensitive (Solana base58) — everything else is upper-cased
 const normSym = (s) => { s = String(s || '').trim(); const m = s.match(/^dex:([^:]+):(.+)$/i); return m ? `DEX:${m[1].toLowerCase()}:${/^0x/i.test(m[2]) ? m[2].toLowerCase() : m[2]}` : s.toUpperCase(); };
@@ -33,7 +34,7 @@ export class PaperBroker {
       id: id || rid('acc_'), token: token || newToken(), name, base: String(base).toUpperCase(), created: this.now(),
       initial: cash, cash, positions: {}, orders: [], fills: [], equity: [],
       settings: { feeBps: +feeBps, minFee: +minFee, slippageBps: +slippageBps, allowShort: !!allowShort, leverage: Math.max(1, +leverage || 1), venueFees: venueFees !== false },
-      realized: 0, fees: 0, peak: cash, maxDD: 0, roundTrips: 0, wins: 0,
+      realized: 0, fees: 0, peak: cash, maxDD: 0,
     };
     this.accounts[a.id] = a; this.dirty = true; this._snap(a, true);
     this.onEvent({ type: 'account', account: a.id, action: 'created' });
@@ -44,7 +45,7 @@ export class PaperBroker {
   deleteAccount(id) { const a = this.get(id); delete this.accounts[a.id]; this.dirty = true; }
   reset(id, cash) {
     const a = this.get(id); const c = cash != null ? +cash : a.initial;
-    Object.assign(a, { initial: c, cash: c, positions: {}, orders: [], fills: [], equity: [], realized: 0, fees: 0, peak: c, maxDD: 0, roundTrips: 0, wins: 0, created: this.now() });
+    Object.assign(a, { initial: c, cash: c, positions: {}, orders: [], fills: [], equity: [], realized: 0, fees: 0, peak: c, maxDD: 0, created: this.now() });
     this._snap(a, true); this.dirty = true; this.onEvent({ type: 'account', account: a.id, action: 'reset' });
     return this.summary(a.id);
   }
@@ -217,7 +218,6 @@ export class PaperBroker {
       p.qty = r6(p.qty + signed);
       if (Math.abs(p.qty) < 1e-9) p.qty = 0;
       if (p.qty !== 0 && Math.sign(p.qty) !== dir) { p.avg = px; p.avgFx = fx; p.opened = q.time; }
-      a.roundTrips++; if (realized - fee > 0) a.wins++;
     }
     realized = r2(realized); p.realized = r2(p.realized + realized); a.realized = r2(a.realized + realized);
     a.cash = r2(a.cash - signed * px * fx - fee); a.fees = r2(a.fees + fee);
@@ -259,11 +259,13 @@ export class PaperBroker {
     }
     const equity = a.cash + mv;
     if (light) return { equity, gross };
+    // a round trip runs from flat to flat and counts as won only if it beats all of its fees, entry included
+    const trips = closedTrades(a.fills).closed.filter((t) => !t.partial), won = trips.filter((t) => t.pnl > 0).length;
     return {
       id: a.id, name: a.name, base: a.base, cash: r2(a.cash), equity: r2(equity), initial: a.initial, returnPct: r2(100 * (equity / a.initial - 1)),
       unrealized: r2(upnl), realized: a.realized, fees: a.fees, exposure: r2(gross), leverageUsed: r2(gross / Math.max(equity, 1e-9)),
       buyingPower: r2(Math.max(0, equity * a.settings.leverage - gross)), maxDrawdownPct: r2(a.maxDD * 100),
-      trades: a.fills.length, roundTrips: a.roundTrips, winRatePct: a.roundTrips ? r2(100 * a.wins / a.roundTrips) : null,
+      trades: a.fills.length, roundTrips: trips.length, winRatePct: trips.length ? r2(100 * won / trips.length) : null,
       positions, openOrders: a.orders.map(pub), settings: a.settings, created: a.created,
     };
   }
@@ -280,9 +282,16 @@ export class PaperBroker {
   }
   fills(id, limit = 50) { return this.get(id).fills.slice(-limit); }
   equityCurve(id) { return this.get(id).equity; }
-  leaderboard() {
-    return Object.values(this.accounts).map((a) => { const s = this.summary(a.id); return { id: a.id, name: a.name, base: a.base, equity: s.equity, returnPct: s.returnPct, maxDrawdownPct: s.maxDrawdownPct, trades: s.trades, winRatePct: s.winRatePct, positions: s.positions.length }; })
-      .sort((x, y) => y.returnPct - x.returnPct);
+  /** Closed-trade statistics and an edge-or-luck verdict. `tests`: accounts competing (default: all of them). */
+  report(id, { tests, trades = 0 } = {}) { const a = this.get(id); return this._report(a, this.summary(a.id), tests ?? Object.keys(this.accounts).length, trades); }
+  _report(a, summary, tests, list = 0) { return buildReport({ fills: a.fills, summary, peak: a.peak, tests, historyFull: a.fills.length < 5000, list }); }
+  /** Ranked by return, which rewards luck; `edge` says whether a result clears the bar for `tests` competing accounts. */
+  leaderboard({ tests } = {}) {
+    const k = tests ?? Object.keys(this.accounts).length;
+    return Object.values(this.accounts).map((a) => {
+      const s = this.summary(a.id), e = this._report(a, s, k).edge;
+      return { id: a.id, name: a.name, base: a.base, equity: s.equity, returnPct: s.returnPct, maxDrawdownPct: s.maxDrawdownPct, trades: s.trades, winRatePct: s.winRatePct, positions: s.positions.length, edge: { verdict: e.verdict, closedTrades: e.trades, tStat: e.tStat, tNeeded: e.tNeeded } };
+    }).sort((x, y) => y.returnPct - x.returnPct);
   }
   list() { return Object.values(this.accounts).map((a) => ({ id: a.id, name: a.name, base: a.base, created: a.created })); }
 

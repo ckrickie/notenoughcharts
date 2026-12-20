@@ -71,7 +71,8 @@ curl 'http://127.0.0.1:8787/api/indicators?symbol=SIM:FAST&interval=1m&studies=r
 | DELETE | `/api/accounts/:id/orders[/:orderId]` | cancel one / all |
 | POST | `/api/accounts/:id/close` `{symbol?}` | market-close |
 | GET | `/api/accounts/:id/fills`, `/api/accounts/:id/orders?status=all`, `/api/accounts/:id/equity` | history |
-| GET | `/api/leaderboard` | visible accounts ranked by return |
+| GET | `/api/accounts/:id/report?trades=20` | closed trades, costs and an [edge-or-luck verdict](#edge-or-luck). `trades` lists the newest closed trades (max 500) |
+| GET | `/api/leaderboard` | visible accounts ranked by return, each with its `edge` verdict |
 | POST | `/api/markets/SIM:FAST` `{speed, vol, tps, jumps, paused}` | control simulated markets |
 | POST | `/api/replay` `{symbol, interval, speed, bars}` | start a replay market |
 | GET | `/api/markets` | active markets, playback speeds and clocks |
@@ -102,3 +103,20 @@ curl 'http://127.0.0.1:8787/api/indicators?symbol=SIM:FAST&interval=1m&studies=r
 ### Paper fills
 
 The standard simulator uses bid and ask quotes, slippage and fees. Limit prices, stop triggers and brackets are modeled in [the paper engine](../src/paper.js). Quote-based fills simplify depth, queue priority, latency, trading hours, corporate actions and borrow costs. The [tick replay model](guide.md#tick-replay) handles partial fills and latency separately. DEX pool simulations add estimated impact, taxes and network costs.
+
+### Edge or luck
+
+A leaderboard ranks by return, and with enough accounts the top one is usually lucky. `GET /api/accounts/:id/report` and `nec report` rebuild closed trades from the account's fills. A trade runs from flat to flat on one symbol, and a fill that flips the position closes one trade and opens the next. The report then tests whether the average trade beats zero after every cost.
+
+| Verdict | Meaning |
+| --- | --- |
+| `no-trades` | No closed trades yet. |
+| `too-few` | Fewer than 30 closed trades. Nothing is concluded either way. |
+| `losing` | The expectancy after costs is zero or negative. |
+| `unproven` | Positive, but the t-statistic of the per-trade P&L is below the bar. |
+| `fragile` | Clears the bar, but one trade made most of the profit or open positions outweigh the closed result. |
+| `likely-edge` | Clears the bar on paper. Paper fills are estimates, so confirm the result on fresh data first. |
+
+The bar starts at t ≥ 2 and rises with the number of simulated accounts on the server, using a one-sided 5% test with a Bonferroni correction (about 2.58 for 10 accounts, 3.29 for 100). That count is a floor. Resets, restarts and strategy tweaks are extra attempts that the server cannot see. `tradesNeeded` estimates how many trades the current edge needs before the test could tell, given its variance.
+
+Costs that no trade carries, such as network fees of failed DEX or pump transactions, are charged against the expectancy and listed under `costs.other`. When older fills have been trimmed (the account keeps the newest 5,000), the report covers only the kept window and says so. A trade counts as won only if it beats all of its fees, entry included. The win rate in `GET /api/accounts/:id` and on the leaderboard uses the same rule.

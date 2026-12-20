@@ -22,7 +22,8 @@ const HELP = `nec — NotEnoughCharts (simulated by default, check routing befor
   nec sell SYM QTY [...same]           (QTY can be "€500" or "500eur" to size by money)
   nec close [SYM|all]                  market-close positions
   nec orders [--all] | cancel ID|all | fills [n] | equity
-  nec board                            leaderboard of visible accounts
+  nec report [--trades N]              closed trades, costs and an edge-or-luck verdict (N = list the newest trades)
+  nec board                            leaderboard of visible accounts, with each one's verdict
   nec markets | sim SYM [--speed X] [--vol V] [--tps N] [--pause|--resume]
   nec memes                            simulated meme coin launchpad (most of them rug)
   nec memes --real                     real meme coins on Binance (spread, 0.10% fee)
@@ -105,6 +106,21 @@ const fmtStatus = (s) => [
   s.positions.length || s.openOrders.length ? '' : '  (flat, no open orders)',
 ].filter(Boolean).join('\n');
 
+const dur = (s) => s == null ? '—' : s < 90 ? Math.round(s) + 's' : s < 5400 ? Math.round(s / 60) + 'm' : s < 172800 ? n(s / 3600, 1) + 'h' : n(s / 86400, 1) + 'd';
+const fmtReport = (r) => {
+  const t = r.trades, e = r.edge, c = r.costs, b = r.base, pf = t.profitFactor ?? (t.grossProfit > 0 ? '∞' : null);
+  return [
+    `${r.account} [${b}] equity ${n(r.result.equity)} (${pct(r.result.returnPct)}) · max DD ${n(r.result.maxDrawdownPct)}% · now ${n(r.result.drawdownPct)}% below peak${r.result.openPositions ? ` · ${r.result.openPositions} open (uPnL ${sgn(r.result.unrealized)})` : ''}`,
+    `${t.closed} closed trades · net ${t.net == null ? '—' : sgn(t.net)} ${b} · win ${t.winRatePct == null ? '—' : n(t.winRatePct) + '%'} · avg win ${t.avgWin == null ? '—' : sgn(t.avgWin)} · avg loss ${t.avgLoss == null ? '—' : sgn(t.avgLoss)} · payoff ${n(t.payoff)} · profit factor ${pf == null ? '—' : typeof pf === 'string' ? pf : n(pf)} · avg hold ${dur(t.avgHoldSec)}`,
+    `costs ${n(c.total)} ${b}${c.pctOfGross != null ? ` (${n(c.pctOfGross, 0)}% of gross profit)` : ''}${c.other ? ` incl. ${n(c.other)} outside trades` : ''}`,
+    `expectancy ${e.expectancy == null ? '—' : sgn(e.expectancy)} ${b}/trade after all costs · t ${e.tStat == null ? '—' : n(e.tStat)} (needs ≥ ${n(e.tNeeded)} with ${e.tests} account${e.tests > 1 ? 's' : ''})${e.tradesNeeded ? ` · ~${e.tradesNeeded.toLocaleString('en-US')} trades to tell at this edge` : ''}`,
+    `VERDICT ${e.verdict}: ${e.summary}`,
+    ...e.flags.map((f) => '  ! ' + f.message),
+    r.bySymbol.length ? 'by symbol: ' + r.bySymbol.slice(0, 6).map((s) => `${s.symbol} ${sgn(s.pnl)} (${s.trades})`).join(' · ') : '',
+    ...(r.recent || []).map((x) => `  ${x.closed != null ? time(x.closed) : '?'} ${x.side.toUpperCase().padEnd(5)} ${x.symbol} ${qf(x.qty)} held ${dur(x.holdSec)} pnl ${sgn(x.pnl)}${x.returnPct != null ? ' (' + pct(x.returnPct) + ')' : ''} fees ${n(x.fees)}${x.partial ? ' [start trimmed]' : ''}`),
+  ].filter(Boolean).join('\n');
+};
+
 const cmd = pos[0];
 switch (cmd) {
   case undefined: case 'help': case '-h': console.log(HELP); break;
@@ -163,7 +179,8 @@ switch (cmd) {
   case 'cancel': { const a = me(); const j = await api('DELETE', `/api/accounts/${a.id}/orders` + (pos[1] && pos[1] !== 'all' ? '/' + pos[1] : ''), null, a.token); out(j, `canceled ${j.canceled}`); break; }
   case 'fills': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/fills?limit=${pos[1] || 20}`, null, a.token); out(j, j.fills.map((f) => `${time(f.time)} ${f.side.toUpperCase()} ${qf(f.qty)} ${f.symbol} @ ${n(f.price)} fee ${n(f.fee)}${f.costs?.impactBps ? ' impact ' + f.costs.impactBps + 'bp' : ''}${f.realized ? ' realized ' + sgn(f.realized) : ''}${f.note ? ' [' + f.note + ']' : ''}`).join('\n') || 'no fills'); break; }
   case 'equity': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/equity`, null, a.token); out(j, j.equity.slice(-30).map((e) => `${time(e.t)} ${n(e.v)}`).join('\n')); break; }
-  case 'board': case 'leaderboard': { const j = await api('GET', '/api/leaderboard', null, selected()?.token); out(j, j.leaderboard.map((a, i) => `${i + 1}. ${a.name.padEnd(16)} ${pct(a.returnPct).padStart(8)} equity ${n(a.equity)} ${a.base} maxDD ${n(a.maxDrawdownPct)}% trades ${a.trades}${a.winRatePct != null ? ' win ' + n(a.winRatePct) + '%' : ''}`).join('\n') || 'no accounts'); break; }
+  case 'report': { const a = me(); const j = await api('GET', `/api/accounts/${a.id}/report?trades=${Math.max(0, +flags.trades || 0)}`, null, a.token); out(j, fmtReport); break; }
+  case 'board': case 'leaderboard': { const j = await api('GET', '/api/leaderboard', null, selected()?.token); out(j, j.leaderboard.map((a, i) => `${i + 1}. ${a.name.padEnd(16)} ${pct(a.returnPct).padStart(8)} equity ${n(a.equity)} ${a.base} maxDD ${n(a.maxDrawdownPct)}% trades ${a.trades}${a.winRatePct != null ? ' win ' + n(a.winRatePct) + '%' : ''}${a.edge ? ` · ${a.edge.verdict}${a.edge.tStat != null ? ` t ${n(a.edge.tStat)}/${n(a.edge.tNeeded)}` : ''}` : ''}`).join('\n') || 'no accounts'); break; }
   case 'markets': { const j = await api('GET', '/api/markets'); out(j, j.markets.map((m) => `${m.symbol} speed ${m.speed}${m.unit ? ' ' + m.unit : 'x'}${m.paused ? ' PAUSED' : ''}${m.regime ? ' regime ' + m.regime : ''}${m.progress != null ? ' ' + Math.round(m.progress * 100) + '%' : ''}`).join('\n') || 'no simulated markets running'); break; }
   case 'sim': {
     const sym = pos[1] || die('usage: nec sim SIM:FAST [--speed 60] [--vol 1.5] [--tps 50] [--pause|--resume]');
