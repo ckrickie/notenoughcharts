@@ -21,8 +21,13 @@ const html = fs.readFileSync('src/index.html', 'utf8')
   .replace('/*CSS*/', () => css)
   .replace('/*LWC*/', () => safe(lwc))
   .replace('/*APP*/', () => safe(app.outputFiles[0].text));
+// A fingerprint of the finished page. The standalone chart compares it with the copy on GitHub
+// to tell whether a newer version exists. Same sources, same fingerprint.
+const { createHash } = await import('crypto');
+const build = createHash('sha256').update(html).digest('hex').slice(0, 12);
+const page = html.replace('<head>', () => `<head><meta name="nec-build" content="${build}">`);
 fs.mkdirSync('docs', { recursive: true });
-fs.writeFileSync('docs/index.html', html);
+fs.writeFileSync('docs/index.html', page);
 const kb = (n) => (n / 1024).toFixed(0) + ' KB';
 const { gzipSync } = await import('zlib');
-console.log(`docs/index.html ${kb(html.length)} (${kb(gzipSync(html).length)} gzipped) · app ${kb(app.outputFiles[0].text.length)} · worker ${kb(workerSrc.length)} · built in ${Date.now() - t0} ms`);
+console.log(`docs/index.html ${kb(page.length)} (${kb(gzipSync(page).length)} gzipped) · build ${build} · app ${kb(app.outputFiles[0].text.length)} · worker ${kb(workerSrc.length)} · built in ${Date.now() - t0} ms`);

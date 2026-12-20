@@ -28,7 +28,7 @@ cd notenoughcharts
 node server/server.mjs
 ```
 
-Open [127.0.0.1:8787](http://127.0.0.1:8787). A fresh server layout starts on **SIM:FAST**. In another terminal, read the same market from the repository directory.
+Open [127.0.0.1:8787](http://127.0.0.1:8787). A fresh server layout starts on **SIM:FAST**. Later, **Settings → Check for updates** installs the newest version and restarts the server ([details](docs/api.md#updates)). In another terminal, read the same market from the repository directory.
 
 ```sh
 node bin/nec.mjs quote SIM:FAST

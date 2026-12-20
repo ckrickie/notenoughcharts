@@ -28,6 +28,10 @@ The owner can set `maxOrderEUR`, `maxPositionEUR`, `maxDailyLossPct`, `maxOrders
 
 An account stop requests cancellation of open orders. A global stop also blocks new accounts. Check each response for `cancelFailed`, especially if routing is disabled or the gateway is unavailable. A stop does not liquidate positions or guarantee that pending cancellations have completed. Review the account state after a restart. Global resume releases stops across accounts.
 
+### Updates
+
+**Settings → Updates → Check for updates** fetches `main` from GitHub and, if it is newer, installs it and restarts the server; the page reloads by itself. It needs the owner key and Git, and `NEC_UPDATES=off` turns it off. The server only fast-forwards `main`. Uncommitted edits to tracked files are kept in a git stash (`git stash list`). Another checked-out branch, or local commits on `main` that GitHub does not have, stop the update with a reason. A folder extracted from the source ZIP becomes a checkout on its first update. `data/`, `.env` and other untracked files are never touched. The standalone chart compares its build with the copy on GitHub and saves the newer file to your downloads.
+
 ### Optional gateway
 
 The [IBKR adapter](../server/ibkr.mjs) is experimental and covered by a local mock gateway. Market data mode is separate from order routing. The default is off. The paper routing policy accepts only paper account IDs with a `DU` prefix. An explicit live policy can send real orders, including automatic responses to gateway confirmation prompts. The standalone HTML demo requires no gateway.
@@ -87,6 +91,8 @@ curl 'http://127.0.0.1:8787/api/indicators?symbol=SIM:FAST&interval=1m&studies=r
 | POST | `/api/accounts/:id/orders` `{symbol: "PUMP:…", side, sol \| notional \| qty \| pct, slippagePct, priorityFeeSol, protect}` | pump order → `submitted`, then `filled` / `failed` / `expired` |
 | GET | `/api/accounts/:id/orders/:orderId` | order status |
 | GET | `/api/whoami` | agent or owner |
+| GET | `/api/update` | running commit and whether updates are on |
+| POST | `/api/update` `{check?}` | owner: fetch `main` from GitHub and install it, then restart. `{check: true}` only compares |
 | POST | `/api/accounts/:id/unkill`, `/api/accounts/:id/reset` | release an account stop or reset a simulated account (owner) |
 | DELETE | `/api/accounts/:id` | delete account (owner) |
 | POST | `/api/resume` | release a global kill (owner) |
