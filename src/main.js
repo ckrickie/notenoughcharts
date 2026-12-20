@@ -902,6 +902,56 @@ function dataModeBox() {
   draw(); return box;
 }
 
+// One click: check GitHub, install, restart. The server updates its own folder (owner key needed);
+// the standalone file can only fetch the newest copy for you to open instead.
+function updatesBox() {
+  const status = h('p', { class: 'muted small' }), btn = h('button', { class: 'btn small primary' }, 'Check for updates');
+  const box = h('div', { class: 'modebox' }, h('div', { class: 'row' }, btn), status);
+  const say = (text) => { status.textContent = text; };
+  const done = (text) => { say(text); btn.disabled = false; btn.textContent = 'Check for updates'; };
+  const busy = (text) => { say(text); btn.disabled = true; btn.textContent = 'Working…'; };
+  if (SERVER) {
+    Promise.all([api('GET', '/api/update'), api('GET', '/api/whoami')]).then(([u, who]) => {
+      const cur = u.current;
+      say(cur ? `Running ${cur.short} from ${new Date(cur.date).toLocaleDateString()} · ${cur.subject}` : `Version ${u.version}`);
+      if (!u.enabled) { btn.disabled = true; btn.title = 'Updates are turned off on this server (NEC_UPDATES=off)'; }
+      else if (!who.owner) { btn.disabled = true; btn.title = 'Owner key required (Data → Owner key)'; }
+    }).catch((e) => say('Could not read the version: ' + e.message));
+    btn.onclick = async () => {
+      busy('Checking GitHub…');
+      let r, before;
+      try { before = (await api('GET', '/api/health')).started; r = await api('POST', '/api/update', {}); }
+      catch (e) { return done(e.message); }
+      if (!r.updated) return done(r.blocked || 'You have the newest version.');
+      const what = `Updated to ${r.latest?.short || 'the newest version'}${r.behind ? ` (${r.behind} change${r.behind > 1 ? 's' : ''})` : ''}.${r.stashed ? ' ' + r.stashed : ''}`;
+      if (!r.restarting) return done(`${what} ${r.note || ''}`);
+      busy(`${what} Restarting the server…`);
+      for (let i = 0; i < 120; i++) {
+        await new Promise((ok) => setTimeout(ok, 500));
+        const hl = await api('GET', '/api/health').catch(() => null);
+        if (hl && hl.started !== before) { location.reload(); return; }
+      }
+      done(`${what} The server did not come back. Start it again with: node server/server.mjs`);
+    };
+  } else {
+    const mine = document.querySelector('meta[name="nec-build"]')?.content;
+    say(mine ? `Standalone chart, build ${mine}` : 'Standalone chart');
+    btn.onclick = async () => {
+      busy('Checking GitHub…');
+      try {
+        const html = await (await fetch('https://raw.githubusercontent.com/ckrickie/notenoughcharts/main/docs/index.html', { cache: 'no-store' })).text();
+        const latest = html.match(/<meta name="nec-build" content="([0-9a-f]+)">/)?.[1];
+        if (!latest) return done('Could not read the version on GitHub.');
+        if (latest === mine) return done('You have the newest version.');
+        const a = h('a', { href: URL.createObjectURL(new Blob([html], { type: 'text/html' })), download: 'index.html' });
+        document.body.append(a); a.click(); a.remove();
+        done(`Build ${latest} was saved to your downloads. Open that index.html instead of this file.`);
+      } catch (e) { done('GitHub is not reachable right now.'); }
+    };
+  }
+  return box;
+}
+
 function openSettings() {
   const st = L.settings;
   const apply = (rebuild) => { saveLayout(); chart.applyOptions(chartOptions()); if (rebuild) { rebuildMainSeries(); rebuildAllStudies(); computeStudies(); } document.documentElement.dataset.theme = st.theme; renderLegend(); updateLegendValues(); };
@@ -934,6 +984,8 @@ function openSettings() {
       h('button', { class: 'btn', onclick: () => { try { const n = JSON.parse(layoutTxt.value); if (!n.studies) throw 0; L = Object.assign(DEFAULT_LAYOUT(), n); saveLayout(); location.reload(); } catch (e) { toast('Not a valid layout'); } } }, 'Import layout'),
       h('button', { class: 'btn danger', onclick: () => { L = DEFAULT_LAYOUT(); saveLayout(); location.reload(); } }, 'Reset everything')),
     layoutTxt,
+    h('div', { class: 'cat' }, 'Updates'),
+    updatesBox(),
     h('div', { class: 'cat' }, 'Performance'),
     h('p', { class: 'muted small mono' }, `Startup to first chart: ${perf.firstPaint ? perf.firstPaint.toFixed(0) + ' ms' : '—'} · Last indicator compute: ${perf.compute?.toFixed(1) ?? '—'} ms (${engine.w ? 'Web Worker' : 'main thread'}) · Draw: ${perf.apply?.toFixed(1) ?? '—'} ms · ${S.bars.length} bars · ${L.studies.length} studies`),
     h('p', { class: 'muted small' }, h('a', { href: 'https://github.com/ckrickie/notenoughcharts', target: '_blank', rel: 'noopener' }, 'Source on GitHub'), ' · MIT license · Charts by ', h('a', { href: 'https://www.tradingview.com/lightweight-charts/', target: '_blank', rel: 'noopener' }, 'TradingView Lightweight Charts™'), ' (Apache 2.0)'));

@@ -17,13 +17,20 @@ import { checkOrder, sanitizeLimits, IBKR_DEFAULT_LIMITS } from './risk.mjs';
 import { loadSecrets, makeOwnerCheck, accountToken, allowedApiRequest, ibkrRoutingLock, shieldPool, shieldDexInfo, shieldSearch } from './guard.mjs';
 import { PumpVenue } from './pump.mjs';
 import { previousSession } from './ticks.mjs';
+import { createUpdater } from './update.mjs';
+import { spawn } from 'node:child_process';
 
 const VERSION = '0.8.0';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (name, d) => { const i = process.argv.indexOf('--' + name); return i > 0 ? process.argv[i + 1] : process.env['NEC_' + name.toUpperCase()] ?? d; };
 
-export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = path.join(ROOT, 'data'), hub: hubOpt, ibkr: ibkrOpt, quiet = false, ownerKey, aliasSecret, pumpCfg = {}, pumpSeed } = {}) {
+export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = path.join(ROOT, 'data'), hub: hubOpt, ibkr: ibkrOpt, quiet = false, ownerKey, aliasSecret, pumpCfg = {}, pumpSeed, updater: updaterOpt, restart } = {}) {
   const log = quiet ? () => {} : (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+  // Updates replace this folder's code from GitHub and restart the server: owner only, and off with NEC_UPDATES=off.
+  const updater = updaterOpt || createUpdater({ root: ROOT });
+  const updatesOn = process.env.NEC_UPDATES !== 'off';
+  const startedAt = Date.now() / 1000;
+  const runningCommit = await updater.current().catch(() => null);
   // Keep gateway messages, order details and provider errors out of server logs.
   // With an injected hub, routing requires an explicitly supplied client.
   const ibkr = ibkrOpt !== undefined ? ibkrOpt : !hubOpt && process.env.IBKR_GATEWAY ? new IbkrClient() : null;
@@ -150,8 +157,19 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     return { mode, crypto, live: { locked: live.locked, reason: live.locked ? 'Live stock data requires a connected gateway.' : null } };
   };
   const routes = [
-    ['GET', /^\/api\/health$/, () => ({ ok: true, name: 'NotEnoughCharts', version: VERSION, time: Date.now() / 1000, data: publicMode(), feeds: { binance: true, dex: 'GeckoTerminal (history) + DexScreener (quotes) + GoPlus (security)', stooq: true, alpaca: !!hub.alpacaKey, twelvedata: !!hub.tdKey, finnhub: !!hub.finnhubKey, fx: hub.fxSource }, halted: !!halted, pump: hub._pump ? hub._pump.status() : 'idle (starts on first use)', accounts: Object.keys(broker.accounts).filter(publicAccount).length, markets: hub.listMarkets().length })],
+    ['GET', /^\/api\/health$/, () => ({ ok: true, name: 'NotEnoughCharts', version: VERSION, commit: runningCommit?.short || null, started: startedAt, time: Date.now() / 1000, data: publicMode(), feeds: { binance: true, dex: 'GeckoTerminal (history) + DexScreener (quotes) + GoPlus (security)', stooq: true, alpaca: !!hub.alpacaKey, twelvedata: !!hub.tdKey, finnhub: !!hub.finnhubKey, fx: hub.fxSource }, halted: !!halted, pump: hub._pump ? hub._pump.status() : 'idle (starts on first use)', accounts: Object.keys(broker.accounts).filter(publicAccount).length, markets: hub.listMarkets().length })],
     ['GET', /^\/api\/mode$/, publicMode],
+    ['GET', /^\/api\/update$/, () => ({ enabled: updatesOn, version: VERSION, current: runningCommit, restarts: !!restart })],
+    ['POST', /^\/api\/update$/, owner(async (q, b) => {
+      if (!updatesOn) throw new FeedError('Updates are turned off on this server (NEC_UPDATES=off).', 423);
+      if (b.check) return updater.check();
+      const r = await updater.update();
+      if (!r.updated) return r;
+      log(`updated ${r.current?.short || 'folder'} -> ${r.latest?.short}`);
+      if (!restart) return { ...r, restarting: false, note: 'Restart the server to run the new version.' };
+      setTimeout(() => { Promise.resolve(restart()).catch(() => log('restart failed: start the server again')); }, 250);
+      return { ...r, restarting: true };
+    })],
     ['POST', /^\/api\/mode$/, owner((q, b) => hub.setMode(b.mode))],
     ['GET', /^\/api\/ibkr$/, owner(async () => {
       await hub.checkIbkr();
@@ -404,7 +422,7 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
   log(`NotEnoughCharts ${VERSION} → http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}`);
   log('Owner key: use NEC_OWNER_KEY if configured, otherwise see secrets.json in the data directory.');
   if (!['127.0.0.1', 'localhost', '::1'].includes(host)) log('warning: listening beyond localhost. Simulated accounts are public. Use only on a trusted network.');
-  const close = async () => { save(); clearInterval(saver); clearInterval(ibCheck); clearInterval(flush); clearInterval(hb); clearInterval(fxTimer); hub.close(); for (const c of clients) c.res.end(); await new Promise((r) => server.close(r)); };
+  const close = async () => { save(); clearInterval(saver); clearInterval(ibCheck); clearInterval(flush); clearInterval(hb); clearInterval(fxTimer); hub.close(); for (const c of clients) c.res.end(); await new Promise((r) => { server.close(r); server.closeAllConnections(); }); }; // keep-alive sockets (a page polling for the restart) must not hold the port
   return { server, hub, broker, port: addr.port, close, save, ownerKey: secrets.ownerKey, pumpVenue };
 }
 
@@ -429,7 +447,13 @@ const round = (x) => { const a = Math.abs(x); return a >= 1000 ? Math.round(x * 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const major = +process.versions.node.split('.')[0];
   if (major < 22) { console.error(`Node ${process.versions.node} found — NotEnoughCharts needs Node 22 or newer (built-in WebSocket).`); process.exit(1); }
-  const s = await createServer({ port: +arg('port', 8787), host: arg('host', '127.0.0.1'), dataDir: path.resolve(arg('data', path.join(ROOT, 'data'))) });
+  // After an update the server saves its state, frees the port and starts the new code in this console.
+  const restart = async () => {
+    await s.close();
+    spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { stdio: 'inherit', cwd: process.cwd(), env: process.env }).unref();
+    process.exit(0);
+  };
+  const s = await createServer({ port: +arg('port', 8787), host: arg('host', '127.0.0.1'), dataDir: path.resolve(arg('data', path.join(ROOT, 'data'))), restart });
   const stop = async () => { await s.close(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
 }
