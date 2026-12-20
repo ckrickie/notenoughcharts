@@ -77,6 +77,10 @@ test('agents trade: accounts, auth, market/limit/bracket orders on a high-speed 
   assert.equal((await post(`/api/accounts/${a.id}/orders`, null, a.token, 'DELETE')).body.canceled, 1);
   const cl = (await post(`/api/accounts/${a.id}/close`, {}, a.token)).body; assert.equal(cl.orders[0].status, 'filled');
   const board = (await get('/api/leaderboard')).body.leaderboard; assert.equal(board.length, 2);
+  const r = (await get(`/api/accounts/${b.id}/report?trades=10`)).body;
+  assert.equal(r.trades.closed, 1); assert.equal(r.recent.length, 1); assert.equal(r.edge.verdict, 'too-few'); assert.equal(r.edge.tests, 2);
+  assert.ok(Math.abs(r.recent[0].pnl - (fills[1].realized - fills[0].fee - fills[1].fee)) < 0.011, 'trade P&L is realized minus both fees');
+  assert.equal(board.find((x) => x.id === b.id).edge.closedTrades, 1);
   await post('/api/markets/SIM%3AFAST', { speed: 1 });
 });
 
@@ -120,7 +124,10 @@ test('agent CLI end to end', async () => {
   assert.match(await run('ind', 'SIM:CALM', '5m', 'rsi', 'macd', 'bb:20:2'), /rsi=.*\n.*macd=/);
   assert.match(await run('cancel', 'all'), /canceled 1/);
   assert.match(await run('close'), /filled/);
-  assert.match(await run('board'), /openclaw-qwen/);
+  const rep = await run('report', '--trades', '5');
+  assert.match(rep, /^openclaw-qwen \[EUR\] equity/); assert.match(rep, /1 closed trades · net [+-]/); assert.match(rep, /VERDICT too-few: 1 closed trade\./); assert.match(rep, /LONG +SIM:CALM .* held .* pnl [+-]/);
+  const rj = JSON.parse(await run('report', '--json')); assert.equal(rj.trades.closed, 1); assert.equal(rj.recent, undefined);
+  assert.match(await run('board'), /openclaw-qwen .* · too-few/);
   assert.match(await run('bars', 'BTCUSDT', '1h', '3'), /BINANCE:BTCUSDT 1h/);
   const j = JSON.parse(await run('status', '--json')); assert.equal(j.positions.length, 0);
 });

@@ -200,6 +200,10 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
       fills: a.route === 'ibkr' ? ibRows(a, await ibkr.trades()).map(ibFill) : broker.fills(a.id, Math.min(5000, +q.get('limit') || 50)),
     }))],
     ['GET', /^\/api\/accounts\/([^/]+)\/equity$/, accountRead((a) => ({ equity: broker.equityCurve(a.id) }))],
+    ['GET', /^\/api\/accounts\/([^/]+)\/report$/, accountRead((a, q) => {
+      if (a.route === 'ibkr') throw new FeedError('reports cover simulated accounts only', 400);
+      return broker.report(a.id, { tests: simAccounts(), trades: Math.max(0, Math.min(500, Math.floor(+q.get('trades')) || 0)) });
+    })],
     ['POST', /^\/api\/accounts\/([^/]+)\/orders$/, async (q, b, m, tok) => {
       const a = broker.auth(m[1], tok); const orders = Array.isArray(b.orders) ? b.orders : [b];
       const out = [];
@@ -336,11 +340,13 @@ export async function createServer({ port = 8787, host = '127.0.0.1', dataDir = 
     return { account: a.name, killed: reason, canceled, cancelFailed };
   }
   async function summaryOf(a) { if (a.route === 'ibkr') return ibSummary(a); return { ...broker.summary(a.id), route: 'sim', limits: a.limits || {}, killed: a.killed || null }; }
-  const board = (tok, ctx) => broker.leaderboard()
+  // every simulated account competes for the top of the board, so each one raises the bar for an edge
+  const simAccounts = () => Object.values(broker.accounts).filter((a) => a.route !== 'ibkr').length;
+  const board = (tok, ctx) => broker.leaderboard({ tests: simAccounts() })
     .filter((x) => canRead(broker.accounts[x.id], tok, ctx))
     .map((x) => {
       const a = broker.accounts[x.id];
-      return a.route === 'ibkr' ? { ...x, route: 'ibkr', ibAccount: a.ibAccount, equity: a._lastEquity ?? null, returnPct: null } : { ...x, route: 'sim', killed: a.killed || null };
+      return a.route === 'ibkr' ? { ...x, route: 'ibkr', ibAccount: a.ibAccount, equity: a._lastEquity ?? null, returnPct: null, edge: null } : { ...x, route: 'sim', killed: a.killed || null };
     });
 
   async function indicatorsFor(q) {

@@ -46,6 +46,8 @@ node bin/nec.mjs ind SIM:FAST 1m rsi ema:20
 
 Give each agent its own simulated account. Keep owner credentials and the server data directory out of the agent’s environment. See the [CLI and OpenClaw setup](docs/api.md#cli-and-openclaw).
 
+A positive return on paper is not yet an edge. `node bin/nec.mjs report` rebuilds closed trades and tests the expectancy after costs against what luck produces across the competing accounts. See [Edge or luck](docs/api.md#edge-or-luck).
+
 ### Paper trading API
 
 The [API reference](docs/api.md#rest-api) covers market data, account permissions and event streams. Simulated account activity is visible to other local clients. Keep the server on loopback.

@@ -158,6 +158,8 @@ export function createTrade(ctx) {
     if (!server && !/^SIM:|^REPLAY:|^MEME:/.test(sym) && !['bn', 'dx'].includes(ctx.getL().src)) t.append(h('div', { class: 'muted small' }, 'Orders fill on this symbol’s live price updates. CSV/demo data has none: use a SIM: or crypto symbol.'));
     return t;
   }
+  // the board ranks by return, which rewards luck; the verdict says whether a result clears the bar
+  const edgeTip = (e) => e && `Edge test: ${e.closedTrades} closed trades, t ${e.tStat ?? '—'} (needs ${e.tNeeded}). Full report: nec report`;
   function agentsView() {
     const wrap = h('div', { class: 'tp' });
     if (!server) {
@@ -173,7 +175,7 @@ export function createTrade(ctx) {
       const on = st.watched.has(a.id);
       wrap.append(h('label', { class: 'tp-row ag' },
         h('input', { type: 'checkbox', checked: on, onchange: (e) => { if (e.target.checked) st.watched.add(a.id); else st.watched.delete(a.id); store.set('watchAgents', [...st.watched]); loadFills(); refresh(); } }),
-        h('div', {}, h('b', {}, `${i + 1}. ${a.name}${a.route === 'ibkr' ? ' · IBKR' : ''}${a.killed ? ' ⛔' : ''}`), h('div', { class: 'muted small' }, `${fmt(a.equity, 2)} ${a.base} · ${a.trades} trades${a.winRatePct != null ? ' · ' + a.winRatePct + '% win' : ''} · DD ${a.maxDrawdownPct}%`)),
+        h('div', {}, h('b', {}, `${i + 1}. ${a.name}${a.route === 'ibkr' ? ' · IBKR' : ''}${a.killed ? ' ⛔' : ''}`), h('div', { class: 'muted small', title: edgeTip(a.edge) }, `${fmt(a.equity, 2)} ${a.base} · ${a.trades} trades${a.winRatePct != null ? ' · ' + a.winRatePct + '% win' : ''} · DD ${a.maxDrawdownPct}%${a.edge ? ' · ' + a.edge.verdict : ''}`)),
         h('b', { class: 'r ' + ((a.returnPct ?? 0) >= 0 ? 'up' : 'down') }, a.returnPct == null ? '—' : (a.returnPct >= 0 ? '+' : '') + a.returnPct.toFixed(2) + '%')));
       const s = st.summaries[a.id];
       if (on && s) for (const p of s.positions) wrap.append(h('div', { class: 'muted small ag-pos', onclick: () => goto(p.symbol) }, `↳ ${short(p.symbol)} ${+p.qty.toFixed(6)} @ ${fmt(p.avg)} (${p.unrealized >= 0 ? '+' : ''}${fmt(p.unrealized, 2)})`));

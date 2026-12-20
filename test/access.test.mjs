@@ -71,6 +71,9 @@ test('simulated reads are public and routed account reads require matching crede
     assert.equal((await get(routed + suffix, owner)).status, 200);
     if (suffix !== '/orders/1') assert.equal((await get('/api/accounts/' + sim.id + suffix)).status, 200);
   }
+  assert.equal((await get(routed + '/report')).status, 401, 'routed reports stay private');
+  assert.equal((await get(routed + '/report', owner)).status, 400, 'reports cover simulated accounts only');
+  assert.equal((await get('/api/accounts/' + sim.id + '/report')).body.edge.verdict, 'no-trades');
   assert.equal((await get(routed + '?token=' + first.token)).status, 401);
   assert.equal((await get(routed + '/orders/2', owner)).status, 404);
   assert.equal((await get(routed, { 'x-nec-token': first.token })).body.equity, 500);
@@ -83,6 +86,9 @@ test('board views include only accounts visible to the caller', async () => {
     assert.deepEqual(await ids({ 'x-nec-token': first.token }), [sim.id, first.id].sort());
     assert.deepEqual(await ids(owner), [sim.id, first.id, second.id].sort());
   }
+  const rows = (await get('/api/leaderboard', owner)).body.leaderboard;
+  assert.equal(rows.find((r) => r.id === first.id).edge, null, 'no verdict for routed accounts');
+  assert.equal(rows.find((r) => r.id === sim.id).edge.tNeeded, 2, 'only the one simulated account competes');
 });
 
 test('the public event stream sends only simulated account snapshots and events', async () => {
